@@ -9,6 +9,16 @@
 
 Ничего не накопилось — следующая работа появится здесь до того, как получит номер версии.
 
+## [0.4.0] — 2026-09-17
+
+### Добавлено
+- `ARCHITECTURE.md` — инструкция по всему стеку простым языком, для человека,
+  не для продолжающего работу агента (это `CLAUDE.md`) и не список трудных
+  случаев (это `CHECKLIST.md`). Путь одного файла от загрузки до результата,
+  зачем каждый инструмент в стеке, как буквально работает текстовый слой в
+  PDF для незрячих, граница PyMuPDF/AGPL с практическим правилом, карта
+  репозитория, что готово по модулям M0–M7, а чего нет.
+
 ## [0.3.0] — 2026-09-17
 
 ### Добавлено
@@ -78,7 +88,8 @@
   (`run.command` / `run.bat`), сам находит подходящий Python (3.10+) и
   ставит зависимости при первом запуске.
 
-[Unreleased]: https://github.com/rashik001/pdf-pipeline/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/rashik001/pdf-pipeline/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/rashik001/pdf-pipeline/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/rashik001/pdf-pipeline/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/rashik001/pdf-pipeline/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/rashik001/pdf-pipeline/releases/tag/v0.1.0
