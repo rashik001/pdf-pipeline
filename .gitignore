@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+data/uploads/*.pdf
+data/out/*/
+!data/out/.gitkeep
+data/registry.csv
+data/registry.json

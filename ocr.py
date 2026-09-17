@@ -1,0 +1,558 @@
+"""
+Модули M2 и M3 — распознавание сканов.
+
+M2: обычный скан, один проход Tesseract.
+M3: тяжёлый скан. Сначала калибровка — на нескольких страницах прогоняются
+    разные варианты предобработки, выбирается лучший по уверенности Tesseract.
+    Затем этим вариантом обрабатывается вся книга, а отдельные провалившиеся
+    страницы переспрашиваются остальными способами.
+
+Обложки, форзацы и иллюстрации не распознаются вовсе — их отсеивает триаж.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import pymupdf
+from PIL import Image
+from scipy.ndimage import uniform_filter
+
+import core
+
+OCR_DPI = 300           # ниже 300 Tesseract заметно теряет качество
+LANG = "rus+eng"
+PSM = "3"               # автоматическая сегментация: ловит и заголовки, и колонки
+CALIBRATION_PAGES = 3   # сколько страниц смотрим при подборе обработки
+RETRY_CONF = 70         # ниже этой уверенности страницу переспрашиваем
+MIN_WORDS = 3           # меньше слов — считаем страницу неудачной
+
+PRESETS = ["plain", "otsu", "sauvola", "deskew_sauvola", "upscale_sauvola"]
+
+# Распознавание идёт в несколько потоков. Основное время страницы — это ожидание
+# внешнего процесса tesseract, на нём GIL отпущен, поэтому потоков достаточно,
+# отдельные процессы не нужны. Результат от числа потоков не зависит: страницы
+# независимы друг от друга, порядок сохраняется.
+#
+# Ограничение сверху — не только ядра, но и память: страница большого формата
+# при локальной бинаризации занимает больше гигабайта. Поэтому число потоков
+# считается от размера конкретной страницы, а не берётся постоянным.
+MAX_WORKERS = 8
+PIXEL_BUDGET = 48_000_000   # сколько пикселей страниц держим в работе одновременно
+
+
+def workers_for(pixels: int) -> int:
+    """Сколько страниц такого размера можно распознавать одновременно."""
+    cpu = os.cpu_count() or 2
+    by_memory = int(PIXEL_BUDGET // max(pixels, 1))
+    return max(1, min(cpu, MAX_WORKERS, by_memory))
+
+
+def _map(pool, fn, items: list):
+    """Выполнить fn для каждого элемента — в пуле, если он есть, иначе подряд."""
+    if pool is None:
+        return [fn(x) for x in items]
+    return list(pool.map(fn, items))
+
+PRESET_LABELS = {
+    "plain": "без обработки",
+    "otsu": "глобальная бинаризация",
+    "sauvola": "локальная бинаризация",
+    "deskew_sauvola": "выравнивание и локальная бинаризация",
+    "upscale_sauvola": "увеличение и локальная бинаризация",
+}
+
+
+def tesseract_available() -> tuple[bool, str]:
+    exe = shutil.which("tesseract")
+    if not exe:
+        return False, "Tesseract не найден"
+    try:
+        out = subprocess.run([exe, "--list-langs"], capture_output=True, text=True, timeout=30)
+        langs = {l.strip() for l in out.stdout.splitlines()[1:] if l.strip()}
+        if "rus" not in langs:
+            return False, "Tesseract есть, но нет русского языка (нужен пакет rus)"
+        return True, "ок"
+    except Exception as e:
+        return False, f"Tesseract не отвечает: {e}"
+
+
+# ---------- предобработка -------------------------------------------------
+
+def render_gray(page, dpi: int = OCR_DPI) -> np.ndarray:
+    pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+    return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+
+
+def otsu_threshold(img: np.ndarray) -> np.ndarray:
+    hist = np.bincount(img.ravel(), minlength=256).astype(float)
+    total = hist.sum()
+    w = np.cumsum(hist)
+    mu = np.cumsum(hist * np.arange(256))
+    valid = (w > 0) & (total - w > 0)
+    between = np.zeros(256)
+    between[valid] = ((mu[-1] * w[valid] / total - mu[valid]) ** 2) / (w[valid] * (total - w[valid]))
+    t = int(np.argmax(between))
+    return np.where(img > t, 255, 0).astype(np.uint8)
+
+
+def sauvola(img: np.ndarray, window: int = 41, k: float = 0.2) -> np.ndarray:
+    """
+    Локальный порог: спасает страницы с неровным фоном и просветом с оборота.
+
+    Считается по месту (out=), а не выражениями: на больших страницах каждое
+    промежуточное выражение — это ещё одна копия всей страницы во float32.
+    На скане 54 Мпикс прежний вариант поднимал расход памяти до ~1.9 ГБ,
+    и из-за этого распознавание нельзя было вести в несколько потоков.
+    Порядок арифметики сохранён — результат тот же байт в байт.
+    """
+    f = img.astype(np.float32)
+    mean = uniform_filter(f, window)
+
+    var = f * f                                   # E[x^2] считаем на месте
+    uniform_filter(var, window, output=var)
+    sq_mean = mean * mean
+    var -= sq_mean
+    del sq_mean
+
+    np.clip(var, 0, None, out=var)
+    np.sqrt(var, out=var)                         # теперь в var лежит std
+    var /= 128.0
+    var -= 1.0
+    var *= k
+    var += 1.0
+    var *= mean                                   # теперь в var лежит порог
+    return np.where(f > var, 255, 0).astype(np.uint8)
+
+
+def estimate_skew(img: np.ndarray) -> float:
+    """Угол перекоса. Ищем по уменьшенной копии, иначе слишком долго."""
+    small = np.array(Image.fromarray(img).resize((700, int(700 * img.shape[0] / img.shape[1]))))
+    binary = (otsu_threshold(small) < 128).astype(np.float32)
+    best_angle, best_score = 0.0, -1.0
+    for angle in np.arange(-2.5, 2.6, 0.5):
+        rot = np.array(Image.fromarray((binary * 255).astype(np.uint8)).rotate(
+            angle, resample=Image.NEAREST, fillcolor=0))
+        profile = (rot > 128).sum(axis=1).astype(np.float32)
+        score = float(np.var(profile))
+        if score > best_score:
+            best_angle, best_score = float(angle), score
+    return best_angle
+
+
+def preprocess(img: np.ndarray, preset: str) -> np.ndarray:
+    if preset == "plain":
+        return img
+    if preset == "otsu":
+        return otsu_threshold(img)
+    if preset == "sauvola":
+        return sauvola(img)
+    if preset == "deskew_sauvola":
+        angle = estimate_skew(img)
+        if abs(angle) > 0.2:
+            img = np.array(Image.fromarray(img).rotate(angle, resample=Image.BICUBIC, fillcolor=255))
+        return sauvola(img)
+    if preset == "upscale_sauvola":
+        h, w = img.shape
+        big = np.array(Image.fromarray(img).resize((int(w * 1.5), int(h * 1.5)), Image.LANCZOS))
+        return sauvola(big, window=61)
+    return img
+
+
+# ---------- распознавание -------------------------------------------------
+
+def run_tesseract(img: np.ndarray, lang: str = LANG, psm: str = PSM, want_boxes: bool = False) -> dict:
+    """Возвращает текст, среднюю уверенность и число слов.
+    want_boxes=True — дополнительно координаты каждого слова (для точечного перечита)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "page.png"
+        Image.fromarray(img).save(src)
+        base = Path(tmp) / "out"
+        # конфиги передаём параметрами, а не именами файлов конфигурации:
+        # так не зависим от того, где у Tesseract лежит папка configs
+        cmd = ["tesseract", str(src), str(base), "-l", lang, "--psm", psm, "--oem", "1",
+               "-c", "tessedit_create_txt=1", "-c", "tessedit_create_tsv=1"]
+        try:
+            subprocess.run(cmd, capture_output=True, timeout=600)
+        except (subprocess.TimeoutExpired, OSError):
+            # одна зависшая или упавшая страница не должна ронять книгу целиком:
+            # возвращаем пустой результат, страница попадёт в список слабых
+            # и человек увидит, что смотреть. Молча подставлять сюда нечего.
+            return {"text": "", "conf": 0.0, "words": 0, "score": 0.0,
+                    "boxes": [] if want_boxes else None}
+
+        text = ""
+        txt_file = base.with_suffix(".txt")
+        if txt_file.exists():
+            text = txt_file.read_text(encoding="utf-8", errors="replace")
+
+        confs, boxes = [], []
+        tsv_file = base.with_suffix(".tsv")
+        if tsv_file.exists():
+            for line in tsv_file.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
+                parts = line.split("\t")
+                if len(parts) >= 12 and parts[11].strip():
+                    try:
+                        c = float(parts[10])
+                    except ValueError:
+                        continue
+                    if c >= 0:
+                        confs.append(c)
+                        if want_boxes:
+                            left, top, w, h = map(int, parts[6:10])
+                            boxes.append({"text": parts[11], "conf": c,
+                                          "left": left, "top": top, "width": w, "height": h})
+
+    words = len(confs)
+    return {
+        "text": core.soft_clean(text),
+        "conf": round(float(np.mean(confs)), 1) if confs else 0.0,
+        "words": words,
+        # оценка: важна и уверенность, и объём уверенно прочитанного
+        "score": round(sum(c for c in confs if c >= 60) / 100.0, 2),
+        "boxes": boxes if want_boxes else None,
+    }
+
+
+# --- точечная перепроверка рискованных мест ------------------------------
+#
+# Кириллица и латиница делят половину алфавита: Х/X, Е/E, Р/P и так далее
+# выглядят одинаково, но это разные символы. Пока движку разрешены оба
+# алфавита сразу, он может прочитать «XIX» как «ХХ» — и сделает это уверенно,
+# оценка распознавания тут не спасает, ошибка не техническая, а смысловая.
+# Лечится не вторым движком, а тем же самым Tesseract с явно суженным
+# алфавитом: если во фрагменте заведомо ожидается только латиница
+# (римские цифры всегда латинские), для него запрещают кириллицу вообще —
+# тогда выбирать не из чего, и движок читает верно.
+#
+# Ищем не всё подряд, а конкретный, хорошо известный по опыту паттерн:
+# короткое слово из букв X, I, V, L, C, D, M (или их кириллических
+# двойников Х, У) рядом со словом-триггером вроде «века» или «том».
+ROMAN_CHARS = set("XIVLCDMХУ")
+ROMAN_SHAPE = re.compile(r"^[XIVLCDMХУ]{1,7}$")
+ROMAN_VALID = re.compile(r"^[IVXLCDM]+$")
+TRIGGER_WORDS = {"века", "век", "веке", "столетия", "столетие", "столетии",
+                  "том", "тома", "томе", "томов", "часть", "издание", "раздел"}
+
+# В каталожных подписях век почти всегда сокращают: «Чайник. XVIII в.», а не
+# «XVIII века». По полным формам такое место не ловилось вовсе. Но «в» — ещё и
+# самый частый предлог русского языка, и пускать по нему на перечит всё подряд
+# нельзя. Поэтому сокращения работают только вместе с признаком формы: токен
+# должен и сам состоять из букв римской цифры. Одной низкой уверенности рядом
+# с «в» для перечита не хватит.
+TRIGGER_ABBREV = {"в", "вв", "стол"}
+
+
+LOW_CONF_THRESHOLD = 60  # ниже этого — сам Tesseract не уверен, стоит перепроверить
+SHORT_TOKEN = re.compile(r"^[A-ZА-ЯЁ]{1,7}$", re.IGNORECASE)
+_STRIP = ".,;:()»«|!'\""
+
+
+def find_roman_risks(boxes: list[dict]) -> list[dict]:
+    """
+    Слова, которые могут оказаться римской цифрой, прочитанной неверно.
+    Триггер ищем не только у соседнего слова, но и через тире —
+    «XVII — вторая половина XX века» вполне обычная конструкция в каталогах,
+    а триггер «века» там в пяти словах от цифры, не в одном.
+
+    Два независимых признака риска, достаточно любого:
+      - форма похожа на римскую цифру (буквы X, I, V, L, C, D, M);
+      - короткое слово, которое сам Tesseract прочитал неуверенно. Иногда
+        словарь русского языка «подтягивает» цифру к похожему настоящему
+        слову — по форме не отличить, а уверенность распознавания при этом
+        заметно ниже обычной.
+    """
+    risks = []
+    for i, b in enumerate(boxes):
+        token = b["text"].strip(_STRIP)
+        if not token:
+            continue
+
+        shape_risk = bool(ROMAN_SHAPE.match(token))
+        conf_risk = bool(SHORT_TOKEN.match(token)) and b["conf"] < LOW_CONF_THRESHOLD
+        if not (shape_risk or conf_risk):
+            continue
+
+        window = [boxes[j]["text"].strip(_STRIP).lower() for j in range(i + 1, min(i + 7, len(boxes)))]
+        if i > 0:
+            window.append(boxes[i - 1]["text"].strip(_STRIP).lower())
+
+        triggered = any(w in TRIGGER_WORDS for w in window)
+        if not triggered and shape_risk:
+            triggered = any(w in TRIGGER_ABBREV for w in window)
+        if triggered:
+            risks.append({"index": i, "token": token, "box": b})
+    return risks
+
+
+def recheck_roman(page, box: dict, px_scale: float) -> str | None:
+    """Пересчитывает один фрагмент отдельно, с латиницей вместо общего алфавита."""
+    pad = 6
+    x = box["left"] / px_scale
+    y = box["top"] / px_scale
+    w = box["width"] / px_scale
+    h = box["height"] / px_scale
+    scale = 72.0 / OCR_DPI
+    rect = pymupdf.Rect((x - pad) * scale, (y - pad) * scale,
+                         (x + w + pad) * scale, (y + h + pad) * scale)
+    try:
+        pix = page.get_pixmap(dpi=900, clip=rect, colorspace=pymupdf.csGRAY)
+    except Exception:
+        return None
+    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+    r = run_tesseract(arr, lang="eng", psm="7")
+    candidate = r["text"].strip()
+    return candidate if ROMAN_VALID.match(candidate) else None
+
+
+def fix_roman_numerals(doc, page, page_text: str, boxes: list[dict] | None,
+                        px_scale: float) -> tuple[str, list[dict]]:
+    """Перепроверяет рискованные места на странице, правит уверенные случаи."""
+    if not boxes:
+        return page_text, []
+    fixes = []
+    for risk in find_roman_risks(boxes):
+        token = risk["token"]
+        fixed = recheck_roman(page, risk["box"], px_scale)
+        if fixed and fixed != token:
+            pattern = re.compile(r"\b" + re.escape(token) + r"\b")
+            new_text, n = pattern.subn(fixed, page_text, count=1)
+            if n:
+                page_text = new_text
+                fixes.append({"before": token, "after": fixed})
+    return page_text, fixes
+
+
+WEAK_WORD_CONF = 45     # ниже этого — слово подозрительно, даже если страница в целом хорошая
+WEAK_WORD_MIN_LEN = 4   # короткий мусор (предлоги, обрывки) в список не тащим
+
+
+def find_weak_words(boxes: list[dict] | None) -> list[dict]:
+    """
+    Отдельные слова с низкой уверенностью — не то же самое, что слабая
+    страница. Страница может в среднем читаться на 90+%, а одно слово внутри
+    неё — на 20%, потому что строка оказалась мельче, смазанной или попала
+    на сгиб. Среднее по странице это прячет, отдельный список — нет.
+    """
+    if not boxes:
+        return []
+    return [{"text": b["text"], "conf": b["conf"]} for b in boxes
+            if b["conf"] < WEAK_WORD_CONF and len(b["text"].strip(_STRIP)) >= WEAK_WORD_MIN_LEN]
+
+
+def calibrate(doc, content_pages: list[int], pool=None, progress=None) -> dict:
+    """
+    Подбор обработки: гоняем все варианты на нескольких страницах.
+    Варианты независимы, поэтому считаются параллельно — на выбор это не влияет,
+    но подбор перестаёт быть самой долгой частью прохода.
+    """
+    sample = [content_pages[i] for i in core.pick_pages(len(content_pages), CALIBRATION_PAGES)]
+    totals = {p: {"score": 0.0, "conf": []} for p in PRESETS}
+    steps_total = len(sample) * len(PRESETS)
+    done = 0
+
+    for page_no in sample:
+        img = render_gray(doc[page_no])
+        results = _map(pool, lambda preset: run_tesseract(preprocess(img, preset)), PRESETS)
+        done += len(PRESETS)
+        if progress:
+            progress(f"подбираю обработку, вариант {done} из {steps_total}", 0, len(content_pages))
+        for preset, r in zip(PRESETS, results):
+            totals[preset]["score"] += r["score"]
+            totals[preset]["conf"].append(r["conf"])
+
+    table = [{
+        "preset": p,
+        "label": PRESET_LABELS[p],
+        "score": round(v["score"], 2),
+        "conf": round(float(np.mean(v["conf"])), 1) if v["conf"] else 0.0,
+    } for p, v in totals.items()]
+    table.sort(key=lambda x: x["score"], reverse=True)
+    return {"pages_used": [p + 1 for p in sample], "results": table, "chosen": table[0]["preset"]}
+
+
+def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
+                 progress=None) -> dict:
+    """
+    Полный проход распознавания.
+    heavy=False — модуль M2, один проход без подбора.
+    heavy=True  — модуль M3, с калибровкой и переспросом плохих страниц.
+    """
+    ok, why = tesseract_available()
+    if not ok:
+        raise RuntimeError(why)
+
+    doc = pymupdf.open(path)
+    try:
+        roles = tri.get("page_roles") or core.classify_pages(doc)
+        content = [r["page"] - 1 for r in roles if r["role"] == "text"]
+        if not content:
+            raise RuntimeError("в файле нет текстовых страниц, распознавать нечего")
+
+        # сколько страниц считаем одновременно — по размеру самой страницы:
+        # у книги обычного формата это все ядра, у скана большого формата
+        # (например, развёрнутого листа) — одна, иначе не хватит памяти
+        probe_px = doc[content[0]].rect.width * doc[content[0]].rect.height * (OCR_DPI / 72.0) ** 2
+        workers = workers_for(int(probe_px))
+        pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+
+        try:
+            calibration = None
+            preset = "sauvola"
+            if heavy:
+                if progress:
+                    progress("подбираю обработку", 0, len(content))
+                calibration = calibrate(doc, content, pool=pool, progress=progress)
+                preset = calibration["chosen"]
+
+            pages, retried, fixes_total, roman_fixes, weak_words_all = [], 0, 0, [], []
+            done = 0
+            first_boxes = None      # слова первой содержательной страницы — для названия
+            first_text = ""
+            # страницы идут порциями: рендер — в этом потоке (pymupdf не рассчитан
+            # на одновременную работу с одним документом), а распознавание порции —
+            # параллельно. Порядок страниц и результат от этого не меняются.
+            for start in range(0, len(content), workers):
+                batch = content[start:start + workers]
+                if progress:
+                    progress(f"распознаю, {PRESET_LABELS[preset]}", done + 1, len(content))
+                imgs = [render_gray(doc[page_no]) for page_no in batch]
+                firsts = _map(pool, lambda im: run_tesseract(preprocess(im, preset), want_boxes=True), imgs)
+
+                for page_no, img, best in zip(batch, imgs, firsts):
+                    best_preset = preset
+
+                    if heavy and (best["conf"] < RETRY_CONF or best["words"] < MIN_WORDS):
+                        retried += 1
+                        alts = [a for a in PRESETS if a != preset]
+                        tries = _map(pool, lambda a: (a, run_tesseract(preprocess(img, a), want_boxes=True)), alts)
+                        for alt, r in tries:
+                            if r["score"] > best["score"]:
+                                best, best_preset = r, alt
+
+                    if first_boxes is None:
+                        first_boxes, first_text = best["boxes"], best["text"]
+
+                    page_text, fixes = core.fix_homoglyphs(best["text"])
+                    fixes_total += fixes
+
+                    # точечная проверка римских цифр — только если знаем масштаб пикселей
+                    # относительно исходной страницы; после выравнивания перекоса
+                    # координаты больше не совпадают напрямую, такие страницы пропускаем
+                    px_scale = {"upscale_sauvola": 1.5}.get(best_preset, 1.0 if best_preset != "deskew_sauvola" else None)
+                    if px_scale:
+                        page_text, rf = fix_roman_numerals(doc, doc[page_no], page_text, best["boxes"], px_scale)
+                        for f in rf:
+                            roman_fixes.append({"page": page_no + 1, **f})
+
+                    table = core.detect_table(best["boxes"])
+                    formula = core.detect_formula(page_text)
+                    weak_words = find_weak_words(best["boxes"])
+                    for w in weak_words:
+                        w["page"] = page_no + 1
+                    weak_words_all.extend(weak_words)
+
+                    pages.append({
+                        "page": page_no + 1,
+                        "text": page_text,
+                        "chars": len(page_text),
+                        "conf": best["conf"],
+                        "words": best["words"],
+                        "preset": best_preset,
+                        "origin": "ocr",
+                        "hazards": {
+                            "table_like": table["table_like"],
+                            "formula_like": formula,
+                        },
+                    })
+                    done += 1
+        finally:
+            if pool is not None:
+                pool.shutdown()
+
+        text = "\n\n".join(p["text"] for p in pages if p["text"])
+
+        # у скана нет текстового слоя, поэтому название титульного листа
+        # становится известно только сейчас — после распознавания
+        title = tri.get("title")
+        title_source = tri.get("title_source")
+        if title_source in (None, "filename"):
+            by_ocr = core.title_from_boxes(first_boxes, first_text)
+            if by_ocr:
+                title, title_source = by_ocr, "ocr"
+
+        confs = [p["conf"] for p in pages if p["words"] >= MIN_WORDS]
+        weak = [p["page"] for p in pages if p["conf"] < RETRY_CONF]
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+        record = {
+            "schema_version": core.SCHEMA_VERSION,
+            "doc_id": tri["sha256"][:16],
+            "source": {
+                "filename": tri["filename"],
+                "sha256": tri["sha256"],
+                "size_bytes": path.stat().st_size,
+                "source_url": None,
+                "ingested_at": now,
+            },
+            "rights": {"holder": core.RIGHTS_HOLDER, "license": None, "access": "machine-readable"},
+            "bibliographic": {
+                "title": title,
+                "title_source": title_source,
+                "author": tri.get("author"),
+                "publisher": None, "year": None,
+                "isbn": core.find_isbn(text),
+                "language": "ru",
+            },
+            "pipeline": {
+                "stage": "ocr_heavy" if heavy else "ocr",
+                "method": "ocr",
+                "ocr": True,
+                "engine": "tesseract",
+                "lang": LANG,
+                "dpi": OCR_DPI,
+                "preset": preset,
+                "preset_label": PRESET_LABELS[preset],
+                "calibration": calibration,
+                "processed_at": now,
+            },
+            "structure": {"toc": [], "has_toc": False},
+            "stats": {
+                "pages": doc.page_count,
+                "content_pages": len(content),
+                "skipped_pages": tri.get("skipped_pages"),
+                "chars": len(text),
+                "words": len(text.split()),
+                "mean_conf": round(float(np.mean(confs)), 1) if confs else 0.0,
+                "retried_pages": retried,
+                "homoglyph_fixes": fixes_total,
+                "roman_numeral_fixes": roman_fixes,
+                "weak_words": weak_words_all[:50],  # ограничиваю, чтобы не раздувать документ
+                "table_pages": [p["page"] for p in pages if p["hazards"]["table_like"]],
+                "formula_pages": [p["page"] for p in pages if p["hazards"]["formula_like"]],
+                "weak_pages": weak,
+            },
+            "pages": pages,
+            "entities": [],
+            "links": [],
+        }
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "document.json").write_text(
+            json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        (out_dir / "book.txt").write_text(text, encoding="utf-8")
+        (out_dir / "book.md").write_text(
+            "\n\n".join(f"<!-- страница {p['page']} -->\n\n{p['text']}" for p in pages if p["text"]),
+            encoding="utf-8")
+        return record
+    finally:
+        doc.close()

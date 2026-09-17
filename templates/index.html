@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Конвейер машиночитаемых изданий</title>
+<link rel="stylesheet" href="/static/app.css?v=4">
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <div class="kicker">Государственный Эрмитаж · внутренний инструмент</div>
+    <h1>Конвейер машиночитаемых изданий</h1>
+    <div class="sub">Загружаете PDF — дальше программа делает всё сама</div>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <h2>Загрузка издания</h2>
+
+  <div class="drop" id="drop" role="button" tabindex="0">
+    <div class="big">Перетащите PDF сюда или нажмите, чтобы выбрать</div>
+    <div class="small">Программа сама поймёт, что это за файл, и сама выберет способ — от вас ничего не требуется</div>
+  </div>
+  <input type="file" id="file" accept="application/pdf" class="file-input">
+
+  <div class="bar hidden" id="bar"><div></div></div>
+  <div class="err hidden" id="err"></div>
+  <div id="result"></div>
+
+  <div class="section">
+    <h2>Обработанные файлы</h2>
+    <div id="history"><div class="empty">Пока пусто.</div></div>
+  </div>
+
+  <footer>
+    Файлы складываются в <code>data/out/&lt;doc_id&gt;/</code> рядом с программой.
+    Идентификатор — хеш файла, поэтому повторная загрузка того же PDF не создаёт дубликат.
+  </footer>
+
+</main>
+
+<script>
+const drop = document.getElementById('drop');
+const fileInput = document.getElementById('file');
+const bar = document.getElementById('bar');
+const err = document.getElementById('err');
+const result = document.getElementById('result');
+
+drop.addEventListener('click', () => fileInput.click());
+drop.addEventListener('keydown', ev => {
+  if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); fileInput.click(); }
+});
+
+['dragenter','dragover'].forEach(e => drop.addEventListener(e, ev => {
+  ev.preventDefault(); drop.classList.add('over');
+}));
+['dragleave','drop'].forEach(e => drop.addEventListener(e, ev => {
+  ev.preventDefault(); drop.classList.remove('over');
+}));
+drop.addEventListener('drop', ev => {
+  const f = ev.dataTransfer.files[0];
+  if (f) send(f);
+});
+fileInput.addEventListener('change', () => {
+  if (fileInput.files[0]) send(fileInput.files[0]);
+});
+
+function esc(s) {
+  return (s || '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+async function send(file) {
+  err.classList.add('hidden');
+  result.innerHTML = '';
+  bar.classList.remove('hidden');
+  const fd = new FormData();
+  fd.append('file', file);
+  try {
+    const r = await fetch('/api/process', { method: 'POST', body: fd });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || 'Ошибка обработки');
+    render(data);
+    loadHistory();
+  } catch (e) {
+    err.textContent = e.message;
+    err.classList.remove('hidden');
+  } finally {
+    bar.classList.add('hidden');
+    fileInput.value = '';
+  }
+}
+
+function metric(k, v) {
+  return v === null || v === undefined || v === '' ? '' :
+    `<div class="metric"><div class="k">${k}</div><div class="v">${v}</div></div>`;
+}
+
+function render(d) {
+  let m = '';
+  m += metric('страниц', d.pages);
+  m += metric('размер', d.size_mb ? d.size_mb + ' МБ' : null);
+  if (d.stats) {
+    m += metric('символов', d.stats.chars.toLocaleString('ru-RU'));
+    m += metric('слов', d.stats.words.toLocaleString('ru-RU'));
+  }
+  if (d.text_ratio !== null && d.text_ratio !== undefined)
+    m += metric('с текстовым слоем', Math.round(d.text_ratio * 100) + '%');
+  if (d.dpi) m += metric('разрешение', Math.round(d.dpi) + ' dpi');
+
+  if (d.content_pages !== null && d.content_pages !== undefined && d.skipped_pages) {
+    const sk = d.skipped_pages;
+    const skipped = (sk.cover || 0) + (sk.image || 0) + (sk.blank || 0);
+    m += metric('содержательных страниц', d.content_pages);
+    if (skipped) m += metric('не в счёт', skipped);
+  }
+
+  let btns = '';
+  if (d.extracted) {
+    btns = `<div class="btns">
+      <a class="btn primary" href="/download/${d.doc_id}/txt">Скачать TXT</a>
+      <a class="btn" href="/download/${d.doc_id}/md">Markdown</a>
+      <a class="btn" href="/download/${d.doc_id}/json">document.json</a>
+    </div>`;
+  } else if (d.ocr_started) {
+    const label = d.method === 'M3' ? 'с подбором обработки (M3)' : 'один проход (M2)';
+    btns = `<div class="mini" id="ocr-hint">Программа сама определила способ: ${label}.</div>
+    <div id="ocr-box"></div>`;
+  } else {
+    btns = `<div class="btns"><a class="btn" href="/download/${d.doc_id}/triage">Отчёт триажа</a></div>`;
+  }
+
+  const sample = d.sample ? `<div class="sample">${esc(d.sample)}…</div>` : '';
+  const warn = (d.stats && d.stats.raw_fallback_pages)
+    ? `<div class="mini">Страниц, где разметчик потерял текст и подставлено сырое извлечение: ${d.stats.raw_fallback_pages}</div>`
+    : '';
+
+  result.innerHTML = `
+    <div class="card ${d.tone}">
+      <div class="verdict">
+        <div class="name">${esc(d.label)}</div>
+        <div class="file">${esc(d.filename)}</div>
+      </div>
+      <div class="reason">${esc(d.reason)}</div>
+      <div class="metrics">${m}</div>
+      <div class="next">${esc(d.next)}</div>
+      ${sample}
+      ${btns}
+      ${warn}
+    </div>`;
+
+  if (d.ocr_started) {
+    const box = document.getElementById('ocr-box');
+    box.innerHTML = '<div class="bar"><div></div></div><div class="mini" id="ocr-msg">запускаю…</div>';
+    clearInterval(ocrTimer);
+    ocrTimer = setInterval(() => pollOcr(d.doc_id), 2000);
+    pollOcr(d.doc_id);
+  }
+}
+
+let ocrTimer = null;
+
+async function pollOcr(docId) {
+  const box = document.getElementById('ocr-box');
+  if (!box) { clearInterval(ocrTimer); return; }
+  const r = await fetch(`/api/ocr/${docId}`);
+  const j = await r.json();
+
+  if (j.state === 'work') {
+    const msg = document.getElementById('ocr-msg');
+    const part = j.total ? ` — страница ${j.done} из ${j.total}` : '';
+    if (msg) msg.textContent = j.msg + part;
+    return;
+  }
+  clearInterval(ocrTimer);
+
+  if (j.state === 'error') {
+    box.innerHTML = `<div class="err">${esc(j.msg)}</div>`;
+    return;
+  }
+  if (j.state === 'done') {
+    const st = j.stats || {};
+    const cal = (j.pipeline && j.pipeline.calibration) || null;
+    let table = '';
+    if (cal) {
+      table = `<div class="mini" style="margin-top:12px">Подбор обработки, страницы ${cal.pages_used.join(', ')}:</div>
+        <table style="margin-top:6px">
+        <tr><th>Обработка</th><th>Оценка</th><th>Уверенность</th></tr>
+        ${cal.results.map(x => `<tr><td>${esc(x.label)}${x.preset === cal.chosen ? ' — выбрана' : ''}</td><td>${x.score}</td><td>${x.conf}</td></tr>`).join('')}
+        </table>`;
+    }
+    box.innerHTML = `
+      <div class="next" style="margin-top:16px">Распознано ${(st.chars || 0).toLocaleString('ru-RU')} символов,
+        средняя уверенность ${st.mean_conf}${st.weak_pages && st.weak_pages.length
+          ? `. Слабые страницы: ${st.weak_pages.join(', ')}` : ''}${st.weak_words && st.weak_words.length
+          ? `. Отдельных слов под вопросом: ${st.weak_words.length} — стоит свериться с document.json` : ''}</div>
+      <div class="btns">
+        <a class="btn primary" href="/download/${docId}/txt">Скачать TXT</a>
+        <a class="btn" href="/download/${docId}/md">Markdown</a>
+        <a class="btn" href="/download/${docId}/json">document.json</a>
+      </div>${table}`;
+    loadHistory();
+  }
+}
+
+async function checkOcrReady() {
+  try {
+    const r = await fetch('/api/ocr-ready');
+    const j = await r.json();
+    if (!j.ok) {
+      const e = document.getElementById('err');
+      e.textContent = 'Распознавание недоступно: ' + j.why + '. Модули M0 и M1 работают.';
+      e.classList.remove('hidden');
+    }
+  } catch (e) {}
+}
+
+async function loadHistory() {
+  const box = document.getElementById('history');
+  try {
+    const r = await fetch('/api/history');
+    const d = await r.json();
+    if (!d.items.length) { box.innerHTML = '<div class="empty">Пока пусто.</div>'; return; }
+    box.innerHTML = `<table>
+      <tr><th>Файл</th><th>Тип</th><th>Стр.</th><th>Файлы</th></tr>
+      ${d.items.map(i => `<tr>
+        <td>${esc(i.filename)}</td>
+        <td><span class="tag ${i.tone}">${esc(i.label)}</span></td>
+        <td>${i.pages || '—'}</td>
+        <td>${i.extracted
+          ? `<a class="btn" href="/download/${i.doc_id}/txt">TXT</a>${i.ocr ? ' <span class="mini">распознано</span>' : ''}`
+          : '<span class="mini">ждёт распознавания</span>'}</td>
+      </tr>`).join('')}
+    </table>`;
+  } catch (e) {
+    box.innerHTML = '<div class="empty">Не удалось загрузить список.</div>';
+  }
+}
+
+loadHistory();
+checkOcrReady();
+</script>
+
+</body>
+</html>

@@ -1,0 +1,704 @@
+"""
+Ядро конвейера: триаж (M0) и извлечение текста (M1).
+Веб-интерфейс только вызывает эти функции, вся логика здесь.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import pymupdf
+
+SCHEMA_VERSION = "1.0"
+RIGHTS_HOLDER = "Государственный Эрмитаж"
+
+# --- пороги триажа ------------------------------------------------------
+MIN_CHARS_PER_PAGE = 100    # меньше — страница считается пустой по тексту
+TEXT_RATIO_TEXT = 0.80      # >= 80% текстовых страниц -> текстовый PDF
+TEXT_RATIO_SCAN = 0.20      # <= 20% -> скан
+SAMPLE_PAGES = 20           # сколько страниц смотрим у толстых книг
+GARBLED_RATIO = 0.15        # доля мусорных символов -> битые шрифты
+
+# --- пороги "тяжёлого" скана -------------------------------------------
+MIN_GOOD_DPI = 200          # ниже — распознавать будет тяжело
+MAX_MIDTONE = 0.28          # доля серых полутонов: фон, шум, просветы
+QUALITY_SAMPLE = 3          # сколько страниц рендерим для оценки качества
+
+
+def sha256(path: Path, chunk=1 << 20) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while block := f.read(chunk):
+            h.update(block)
+    return h.hexdigest()
+
+
+
+# составные слова, где дефис — часть слова, а не перенос по слогам.
+# Если разрыв строки приходится ровно на этот дефис, его нельзя стирать:
+# «художественно-\nпромышленная» должно остаться «художественно-промышленная»,
+# а не слипнуться в «художественнопромышленная» — иначе поиск по названию
+# организации перестаёт работать. Список не претендует на полноту,
+# это конкретные повторяющиеся случаи, а не общее правило.
+_HYPHEN_KEEP = {
+    "санкт", "усть", "юго", "северо", "южно", "западно", "восточно", "северно",
+    "художественно", "историко", "научно", "технико", "финансово",
+    "профессионально", "учебно", "медико", "военно", "физико", "химико",
+    "литературно", "общественно", "социально", "естественно",
+}
+
+
+def soft_clean(text: str) -> str:
+    text = text.replace("\u00ad", "")
+
+    def _join_hyphen(m: re.Match) -> str:
+        left, right = m.group(1), m.group(2)
+        if left.lower() in _HYPHEN_KEEP:
+            return f"{left}-{right}"      # постоянный дефис — оставляем
+        return f"{left}{right}"           # перенос по слогам — склеиваем
+
+    text = re.sub(r"(\w+)-\n(\w+)", _join_hyphen, text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+
+# латинские буквы, неотличимые на вид от кириллических
+_LAT2CYR = str.maketrans("ABCEHKMOPTXacekopxyu", "АВСЕНКМОРТХасекорхуи")
+_CYR = re.compile(r"[а-яёА-ЯЁ]")
+_LAT = re.compile(r"[a-zA-Z]")
+
+
+def _cyr_share(s: str) -> float:
+    c, l = len(_CYR.findall(s)), len(_LAT.findall(s))
+    return c / (c + l) if c + l else 0.0
+
+
+def fix_homoglyphs(text: str) -> tuple[str, int]:
+    """
+    Распознавание часто подставляет латинские буквы вместо кириллических:
+    «Tak» вместо «так», «BBK» вместо «ББК». Глазами не видно, а поиск ломается.
+    Чиним только там, где вокруг русский текст, и только если слово после
+    замены становится целиком кириллическим. Английские абзацы не трогаем.
+    """
+    fixed = 0
+    out = []
+    for para in text.split("\n\n"):
+        if _cyr_share(para) < 0.7:
+            out.append(para)
+            continue
+
+        def repl(match):
+            nonlocal fixed
+            w = match.group(0)
+            if not _LAT.search(w):
+                return w
+            candidate = w.translate(_LAT2CYR)
+            if _LAT.search(candidate):      # осталась латиница — не наш случай
+                return w
+            fixed += 1
+            return candidate
+
+        out.append(re.sub(r"[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё-]*", repl, para))
+    return "\n\n".join(out), fixed
+
+
+# TXT — это версия для чтения вслух: её слушают синтезаторы речи и программы
+# экранного доступа, ради чего проект во многом и затевался. Разметка в неё
+# попадать не должна. Разметчик оставляет в тексте служебные вставки HTML —
+# комментарии вокруг текста, найденного внутри иллюстрации, и переносы <br>;
+# прежняя чистка сносила только символ «>», превращая их в обрывки
+# «<!-- Start of picture text --» и «<br», которые диктор прочитает вслух.
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+_HTML_BR = re.compile(r"<br\s*/?>", re.I)
+_HTML_TAG = re.compile(r"</?[a-zA-Z][^<>]{0,200}>")
+
+
+# Таблицы разметчик отдаёт трубами Markdown. В Markdown это уместно, в TXT —
+# нет: диктор читает «вертикальная черта» между каждой ячейкой, а строка-
+# разделитель «|---|---|» превращается в набор тире. Содержимое ячеек при этом
+# нужно сохранить целиком — структуру таблицы программа и так не восстанавливает
+# и честно помечает страницу как table_like, но текст из ячеек терять нельзя.
+_MD_TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
+
+
+def _flatten_table_row(line: str) -> str | None:
+    """
+    Строка таблицы -> обычная строка: ячейки через тире, труб не остаётся.
+    None означает, что строку надо выбросить совсем.
+    """
+    # строкой таблицы считаем только то, что начинается с трубы: случайная
+    # труба посреди обычного текста таблицей не является
+    if not line.lstrip().startswith("|"):
+        return line
+    if _MD_TABLE_SEP.match(line):
+        return None                    # строка-разделитель содержания не несёт
+    # перенос внутри ячейки для чтения вслух — это просто пробел
+    cells = [c.strip() for c in _HTML_BR.sub(" ", line).strip().strip("|").split("|")]
+    return " — ".join(c for c in cells if c)
+
+
+def strip_markup(md: str) -> str:
+    """
+    Убирает разметку из Markdown, оставляя сам текст.
+
+    Порядок здесь важен. Строка таблицы в Markdown — это одна строка, а
+    переносы внутри ячеек сделаны через <br>. Если сначала развернуть <br>
+    в переводы строк, строка таблицы развалится на несколько и разобрать её
+    уже нельзя. Поэтому таблицы разбираются первыми, и только потом <br>
+    превращается в перенос в обычном тексте. Снятие звёздочек и решёток —
+    последним: иначе оно съело бы «>» и покрошило теги на обрывки.
+    """
+    text = _HTML_COMMENT.sub("", md)
+    # строки-разделители выбрасываются целиком, а не оставляют пустую строку:
+    # иначе первая строка таблицы отрывается от остальных и читается как заголовок
+    rows = (_flatten_table_row(l) for l in text.split("\n"))
+    text = "\n".join(r for r in rows if r is not None)
+    text = _HTML_BR.sub("\n", text)
+    text = _HTML_TAG.sub("", text)
+    return re.sub(r"^#+\s*|[*_`>]", "", text, flags=re.M)
+
+
+# --- название издания и ISBN ---------------------------------------------
+#
+# Название — единственное место реестра, где легко начать врать. Поэтому
+# программа не выбирает «самое похожее на название», а идёт по источникам
+# в порядке надёжности и записывает, откуда взяла: metadata (так сказано
+# в самом файле), layout (выделено на титульном листе кеглем или прописными),
+# ocr (то же, но с распознанного скана), filename (не нашли, взяли имя файла).
+# Поле title_source видно в реестре — оператор сразу знает, чему верить.
+
+_META_JUNK = {"", "(anonymous)", "untitled", "без имени", "документ", "document"}
+_SECTION_WORDS = {"содержание", "оглавление", "введение", "аннотация", "summary"}
+
+
+def _meta_title(meta_title: str, filename: str) -> str | None:
+    """Название из метаданных PDF, если оно не мусор и не то же имя файла."""
+    t = (meta_title or "").strip()
+    if t.lower() in _META_JUNK or len(t) < 4:
+        return None
+    if t.lower().endswith(".pdf"):
+        return None
+    # генераторы часто кладут в метаданные имя файла или путь
+    stem = Path(filename).stem
+    if t == stem or t.replace(" ", "_") == stem or t.startswith("Microsoft Word -"):
+        return None
+    return t
+
+
+def _is_caps(s: str) -> bool:
+    letters = [c for c in s if c.isalpha()]
+    if len(letters) < 4:
+        return False
+    return sum(1 for c in letters if c.isupper()) / len(letters) >= 0.8
+
+
+def _clean_title(parts: list[str]) -> str | None:
+    t = re.sub(r"\s+", " ", " ".join(parts)).strip(" .,:;-–—_")
+    if len(t) < 4 or len(t) > 200:
+        return None
+    if t.lower() in _SECTION_WORDS:
+        return None
+    if sum(1 for c in t if c.isalpha()) < 4:
+        return None
+    return t
+
+
+def title_from_layout(page) -> str | None:
+    """
+    Название по вёрстке титульного листа. Два признака, в таком порядке:
+    самый крупный кегль на странице, а среди строк этого кегля — набранные
+    прописными. Второй признак нужен там, где вся страница набрана одним
+    кеглем и заголовок выделен только капителью: так устроены титульные
+    листы учебных изданий.
+    """
+    lines = []
+    for b in page.get_text("dict").get("blocks", []):
+        for l in b.get("lines", []):
+            txt = "".join(sp["text"] for sp in l.get("spans", [])).strip()
+            if txt and l.get("spans"):
+                lines.append({"text": txt, "size": round(max(sp["size"] for sp in l["spans"]), 1),
+                              "top": l["bbox"][1]})
+    if not lines:
+        return None
+
+    top_limit = page.rect.height * 0.75          # выходные данные внизу — не название
+    lines = [l for l in lines if l["top"] <= top_limit]
+    if not lines:
+        return None
+
+    biggest = max(l["size"] for l in lines)
+    candidates = [l for l in lines if l["size"] >= biggest - 0.1]
+
+    caps = [l for l in candidates if _is_caps(l["text"])]
+    chosen = sorted(caps or candidates, key=lambda l: l["top"])
+
+    # берём только строки, идущие подряд: заголовок — это несколько строк
+    # вплотную, а не всё крупное, что нашлось по странице. Без этого из
+    # страницы с однородным кеглем собирается бессмыслица из обрывков
+    # («1. Задание меры», «Инженерные»).
+    step = biggest * 2.2
+    run = [chosen[0]]
+    for prev, cur in zip(chosen, chosen[1:]):
+        if cur["top"] - prev["top"] > step:
+            break
+        run.append(cur)
+    return _clean_title([l["text"] for l in run[:4]])
+
+
+# страница выходных данных: УДК, ББК, ISBN, «печатается по решению».
+# Названия там нет, а крупный шрифт есть — если её принять за титульную,
+# в реестр уедет кусок библиографического шифра вместо названия книги.
+_IMPRINT_MARKERS = ("удк", "ббк", "isbn", "печатается по решению", "составитель")
+
+
+def looks_like_imprint(text: str) -> bool:
+    head = (text or "")[:400].lower()
+    return sum(1 for m in _IMPRINT_MARKERS if m in head) >= 2
+
+
+_STRIP = ".,;:()»«|!'\""
+
+
+def title_from_boxes(boxes: list[dict] | None, page_text: str = "") -> str | None:
+    """
+    Название с распознанного скана. Текстового слоя нет, кегля тоже нет —
+    есть только высота распознанных слов, поэтому судим по ней.
+
+    Правило нарочно строгое. Неверное название в реестре хуже, чем честное
+    «имя файла»: первое выглядит достоверно и разъедется по другим системам,
+    второе человек увидит и поправит. Поэтому если у страницы нет внятного
+    перепада в высоте букв или она похожа на выходные данные — не гадаем.
+    """
+    if not boxes or looks_like_imprint(page_text):
+        return None
+
+    # Шум от плохого скана даёт отдельные «слова» с огромной и неверной высотой:
+    # исковерканный прямоугольник вместо буквы, обрывок линии таблицы. Разброс
+    # высоты один и тот же что у настоящего декоративного заголовка каталога,
+    # что у мусора на анкете — по одной высоте их не отличить. Отличает
+    # уверенность и длина: заголовок — это настоящие слова, распознанные
+    # уверенно (90%+), а мусор — короткие обрывки на грани или ниже уверенности
+    # Tesseract в самом себе. Порог уверенности взят заметно строже общего
+    # WEAK_WORD_CONF: здесь неверная догадка идёт не в список «посмотри сам»,
+    # а прямо в название издания, а это записывается как факт.
+    words = [b for b in boxes if b["conf"] >= 70 and b["height"] > 0
+             and len(b["text"].strip(_STRIP)) >= 3]
+    if len(words) < 2:
+        return None
+
+    heights = sorted(b["height"] for b in words)
+    median = heights[len(heights) // 2]
+    tallest = heights[-1]
+    if tallest < median * 1.6:
+        return None                      # страница набрана ровно, титула не видно
+
+    limit = max(median * 1.6, tallest * 0.7)
+    big = [b for b in words if b["height"] >= limit]
+    if not (1 <= len(big) <= 12):
+        return None
+
+    # собираем по строкам: сначала сверху вниз, внутри строки — слева направо
+    line_h = max(median, 1)
+    big.sort(key=lambda b: (round(b["top"] / line_h), b["left"]))
+    return _clean_title([b["text"].strip() for b in big])
+
+
+_ISBN_RE = re.compile(r"ISBN[\s:]*([0-9][0-9\-\s–—]{8,24}[0-9Xx])")
+
+
+def _isbn_valid(digits: str) -> bool:
+    if len(digits) == 13 and digits.isdigit():
+        s = sum((1 if i % 2 == 0 else 3) * int(c) for i, c in enumerate(digits))
+        return s % 10 == 0
+    if len(digits) == 10:
+        body, check = digits[:9], digits[9].upper()
+        if not body.isdigit():
+            return False
+        s = sum((10 - i) * int(c) for i, c in enumerate(body))
+        s += 10 if check == "X" else (int(check) if check.isdigit() else 0)
+        return s % 11 == 0
+    return False
+
+
+def find_isbn(text: str) -> str | None:
+    """
+    ISBN из текста — только тот, что сошёлся по контрольной цифре.
+    На распознанном скане цифры путаются, и без проверки сюда легко попал бы
+    правдоподобный, но неверный номер. Контрольная сумма как раз и решает,
+    имеем мы право его записать или нет.
+    """
+    for m in _ISBN_RE.finditer(text or ""):
+        raw = re.sub(r"[\s–—]", "-", m.group(1))
+        digits = re.sub(r"[^0-9Xx]", "", raw)
+        if _isbn_valid(digits):
+            return raw.strip("-")
+    return None
+
+
+def garbled_ratio(text: str) -> float:
+    if not text:
+        return 0.0
+    allowed = ".,;:!?()[]{}«»\"'-–—/\\%№&@#*+=<>|_~$§"
+    bad = sum(1 for ch in text if not (ch.isalnum() or ch.isspace() or ch in allowed))
+    return bad / len(text)
+
+
+def pick_pages(total: int, limit: int) -> list[int]:
+    if total <= limit:
+        return list(range(total))
+    step = total / limit
+    return sorted({int(i * step) for i in range(limit)})
+
+
+def scan_quality(doc, page_numbers=None) -> dict:
+    """Качество скана: разрешение и зашумлённость. Только по содержательным страницам."""
+    dpis, midtones = [], []
+    pool = page_numbers if page_numbers else list(range(doc.page_count))
+    if not pool:
+        return {"dpi": None, "midtone": None}
+    for i in [pool[j] for j in pick_pages(len(pool), QUALITY_SAMPLE)]:
+        page = doc[i]
+        w_in = page.rect.width / 72.0
+        for img in page.get_images(full=True):
+            try:
+                info = doc.extract_image(img[0])
+                if w_in > 0 and info.get("width"):
+                    dpis.append(info["width"] / w_in)
+            except Exception:
+                pass
+        try:
+            pix = page.get_pixmap(dpi=90, colorspace=pymupdf.csGRAY)
+            arr = np.frombuffer(pix.samples, dtype=np.uint8)
+            midtones.append(float(((arr > 60) & (arr < 200)).mean()))
+        except Exception:
+            pass
+
+    return {
+        "dpi": round(float(np.median(dpis)), 0) if dpis else None,
+        "midtone": round(float(np.mean(midtones)), 3) if midtones else None,
+    }
+
+
+def page_role(page, doc=None) -> tuple[str, dict]:
+    """
+    Чем является страница: текст, иллюстрация, обложка или пустая.
+    Обложки, форзацы и вклейки не должны влиять ни на вердикт, ни на распознавание.
+
+    Сначала смотрим в текстовый слой, и только потом — на картинку страницы.
+    Оценка по пикселям (много цвета, мало белого) нужна там, где спросить
+    больше некого, то есть на сканах. Если у страницы есть собственный текст,
+    спорить с ним незачем: это факт, а не догадка по доле белого.
+    """
+    chars = len((page.get_text("text") or "").strip())
+
+    pix = page.get_pixmap(dpi=70)
+    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    rgb = arr[:, :, :3].astype(np.int16)
+    gray = rgb.mean(axis=2)
+
+    m = {
+        "white": round(float((gray > 200).mean()), 3),      # доля бумаги
+        "sat": round(float((rgb.max(axis=2) - rgb.min(axis=2)).mean()), 1),  # цветность
+        "ink": round(float((gray < 100).mean()), 4),        # доля тёмного
+        "midtone": round(float(((gray > 60) & (gray < 200)).mean()), 3),
+        "chars": chars,
+    }
+
+    if chars >= MIN_CHARS_PER_PAGE:
+        return "text", m
+    if m["white"] > 0.985 and m["ink"] < 0.002:
+        return "blank", m
+    if m["white"] < 0.60 or m["sat"] > 12:
+        return "image", m
+    return "text", m
+
+
+ROLE_LABELS = {"text": "текст", "image": "иллюстрация", "blank": "пустая", "cover": "обложка"}
+
+
+def classify_pages(doc) -> list[dict]:
+    """Роль каждой страницы. Первые и последние иллюстрации помечаются обложкой."""
+    roles = []
+    for i in range(doc.page_count):
+        role, m = page_role(doc[i])
+        roles.append({"page": i + 1, "role": role, **m})
+
+    # обложкой считаем только самую первую и самую последнюю страницу,
+    # остальное нетекстовое остаётся иллюстрацией или форзацем
+    for i in (0, doc.page_count - 1):
+        if 0 <= i < len(roles) and roles[i]["role"] == "image":
+            roles[i]["role"] = "cover"
+    return roles
+
+
+# --- детекторы трудных мест на странице -----------------------------------
+#
+# Не пытаются распознать таблицу или формулу правильно — Tesseract для этого
+# не предназначен, у таблицы после него теряется структура строк и столбцов,
+# формула превращается в кашу из случайных символов. Задача этих функций
+# скромнее: заметить, что здесь что-то не так, и пометить страницу, а не
+# выдать её как обычный текст, в котором просто ошибся десяток букв.
+
+FORMULA_SYMBOLS = set("∑∫√±≤≥≈∞≠÷×∂∆αβγδεθλμπσφχψω")
+FORMULA_PATTERN = re.compile(
+    r"[a-zA-Zа-яА-Я]\s*[=≈≤≥]\s*[\d.\-]|[a-zA-Zа-яА-Я][²³¹⁰⁴⁵⁶⁷⁸⁹]|[⁄∕]\s*[a-zA-Zа-яА-Я\d]"
+)
+
+
+def detect_formula(text: str) -> bool:
+    """Грубая эвристика: заметно математических символов и конструкций на странице."""
+    symbols = sum(1 for ch in text if ch in FORMULA_SYMBOLS)
+    patterns = len(FORMULA_PATTERN.findall(text))
+    return (symbols + patterns) >= 2
+
+
+def detect_table(boxes: list[dict] | None, line_tol: int = 12, min_gap_abs: int = 25) -> dict:
+    """
+    Ищет повторяющиеся большие промежутки между словами на одной высоте —
+    признак столбцов. Возвращает флаг и число строк, где это видно,
+    не структуру таблицы: где стоит гадать, программа гадать не должна.
+    line_tol и min_gap_abs — в тех же единицах, что и координаты boxes
+    (пиксели скана при OCR, точки PDF при родном текстовом слое).
+    """
+    if not boxes or len(boxes) < 6:
+        return {"table_like": False, "aligned_lines": 0}
+
+    lines: dict[int, list[dict]] = {}
+    for b in sorted(boxes, key=lambda b: b["top"]):
+        key = next((k for k in lines if abs(k - b["top"]) <= line_tol), None)
+        lines.setdefault(key if key is not None else b["top"], []).append(b)
+
+    gaps_by_line = []
+    for words in lines.values():
+        if len(words) < 3:
+            continue
+        words = sorted(words, key=lambda w: w["left"])
+        gaps = [words[i + 1]["left"] - (words[i]["left"] + words[i]["width"])
+                for i in range(len(words) - 1)]
+        if not gaps:
+            continue
+        med = sorted(gaps)[len(gaps) // 2] or 1
+        big = [words[i]["left"] + words[i]["width"] + gaps[i] // 2
+               for i, g in enumerate(gaps) if g > 2.5 * med and g > min_gap_abs]
+        if big:
+            gaps_by_line.append(big)
+
+    # столбец — это большой промежуток, повторяющийся на одном и том же
+    # месте в нескольких разных строках подряд
+    positions = [x for line in gaps_by_line for x in line]
+    aligned = 0
+    for x in positions:
+        if sum(1 for line in gaps_by_line if any(abs(x - p) <= 20 for p in line)) >= 3:
+            aligned += 1
+    aligned_lines = len(gaps_by_line) if aligned else 0
+    return {"table_like": aligned_lines >= 3, "aligned_lines": aligned_lines}
+
+
+
+
+def triage(path: Path, original_name: str | None = None) -> dict:
+    """M0. Определяет: текстовый PDF, обычный скан или тяжёлый скан."""
+    name = original_name or path.name
+    rec = {
+        "filename": name,
+        "size_mb": round(path.stat().st_size / 1024 / 1024, 2),
+        "sha256": sha256(path),
+    }
+    doc = pymupdf.open(path)
+    try:
+        if doc.needs_pass:
+            rec.update(verdict="ERROR", reason="файл защищён паролем")
+            return rec
+
+        rec["pages"] = doc.page_count
+        meta = doc.metadata or {}
+        meta_title = _meta_title(meta.get("title") or "", name)
+        rec["title"] = meta_title or Path(name).stem
+        rec["title_source"] = "metadata" if meta_title else "filename"
+        rec["author"] = (meta.get("author") or "").strip() or None
+        rec["has_toc"] = len(doc.get_toc()) > 0
+
+        # 1. Определяем, что за страницы в книге
+        roles = classify_pages(doc)
+        rec["page_roles"] = roles
+        content = [r["page"] - 1 for r in roles if r["role"] == "text"]
+        skipped = [r["page"] - 1 for r in roles if r["role"] != "text"]
+        rec["content_pages"] = len(content)
+        rec["skipped_pages"] = {
+            "cover": sum(1 for r in roles if r["role"] == "cover"),
+            "image": sum(1 for r in roles if r["role"] == "image"),
+            "blank": sum(1 for r in roles if r["role"] == "blank"),
+        }
+
+        # название по вёрстке титульного листа — только если в метаданных пусто
+        if rec["title_source"] == "filename" and content:
+            by_layout = title_from_layout(doc[content[0]])
+            if by_layout:
+                rec["title"], rec["title_source"] = by_layout, "layout"
+
+        if not content:
+            q = scan_quality(doc)
+            rec.update(q)
+            rec["text_ratio"] = 0.0
+            rec["verdict"] = "IMAGES_ONLY"
+            rec["reason"] = "текстовых страниц не найдено, только иллюстрации и обложки"
+            return rec
+
+        # 2. Текстовый слой ищем только на содержательных страницах
+        pages = [content[j] for j in pick_pages(len(content), SAMPLE_PAGES)]
+        text_pages = total_chars = 0
+        sample = []
+        for i in pages:
+            txt = (doc[i].get_text("text") or "").strip()
+            total_chars += len(txt)
+            if len(txt) >= MIN_CHARS_PER_PAGE:
+                text_pages += 1
+            if len(sample) < 3 and txt:
+                sample.append(txt[:400])
+
+        checked = len(pages) or 1
+        ratio = text_pages / checked
+        rec["pages_checked"] = checked
+        rec["text_ratio"] = round(ratio, 2)
+        rec["avg_chars"] = int(total_chars / checked)
+        rec["garbled"] = round(garbled_ratio(" ".join(sample)), 3)
+        rec["sample"] = sample[0] if sample else ""
+
+        if ratio >= TEXT_RATIO_TEXT and rec["garbled"] <= GARBLED_RATIO:
+            rec["verdict"] = "TEXT"
+            rec["reason"] = "текстовый слой есть на всех содержательных страницах"
+            return rec
+
+        if ratio >= TEXT_RATIO_TEXT:
+            rec["verdict"] = "TEXT_BROKEN"
+            rec["reason"] = "текст есть, но похож на кашу из-за шрифтов"
+            rec.update(scan_quality(doc, content))
+            return rec
+
+        # 3. Качество скана — тоже только по содержательным страницам
+        q = scan_quality(doc, content)
+        rec.update(q)
+        hard = []
+        if q["dpi"] is not None and q["dpi"] < MIN_GOOD_DPI:
+            hard.append(f"низкое разрешение, {int(q['dpi'])} dpi")
+        if q["midtone"] is not None and q["midtone"] > MAX_MIDTONE:
+            hard.append("серый фон и шум")
+        if ratio > TEXT_RATIO_SCAN:
+            hard.append("текст есть лишь на части страниц")
+
+        if hard:
+            rec["verdict"] = "SCAN_HARD"
+            rec["reason"] = "; ".join(hard)
+        else:
+            rec["verdict"] = "SCAN"
+            rec["reason"] = "чистый скан, распознавание должно пройти нормально"
+        return rec
+    finally:
+        doc.close()
+
+
+def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
+    """M1. Извлечение текста из PDF с текстовым слоем."""
+    import pymupdf4llm
+
+    doc = pymupdf.open(path)
+    try:
+        toc = doc.get_toc() or []
+        page_count = doc.page_count
+        raw_pages = [soft_clean(doc[i].get_text("text") or "") for i in range(page_count)]
+        # координаты слов из самого PDF — тот же формат, что использует детектор таблиц
+        word_boxes = []
+        for i in range(page_count):
+            words = doc[i].get_text("words")
+            word_boxes.append([
+                {"text": w[4], "left": w[0], "top": w[1], "width": w[2] - w[0], "height": w[3] - w[1]}
+                for w in words
+            ])
+    finally:
+        doc.close()
+
+    # Разметчику запрещено распознавать что-либо самому.
+    #
+    # Начиная с pymupdf4llm 1.28 to_markdown по умолчанию сам решает, что часть
+    # страниц стоит распознать, и зовёт свой Tesseract — с английским языком.
+    # На русской книге с нормальным текстовым слоем это давало два вреда сразу:
+    # в текст вклеивалась каша, вычитанная с иллюстраций и схем
+    # («Texnuveckan paseedka<br>= | =<br>Goa» вместо подписи к рисунку), а в
+    # document.json при этом честно стояло "ocr": false, "method": "text_layer".
+    # Плюс результат M1 начинал зависеть от того, стоит ли на машине Tesseract.
+    # Распознавание — дело M2/M3, там для него есть русский язык и защиты.
+    try:
+        chunks = pymupdf4llm.to_markdown(str(path), page_chunks=True, use_ocr=False)
+    except TypeError:
+        # версии до 1.28 ничего сами не распознают, параметра у них нет
+        chunks = pymupdf4llm.to_markdown(str(path), page_chunks=True)
+
+    pages, md_parts, fallbacks = [], [], 0
+    for i, ch in enumerate(chunks, start=1):
+        clean = soft_clean(ch.get("text") or "")
+        raw = raw_pages[i - 1] if i <= len(raw_pages) else ""
+        origin = "layout"
+        if len(clean) < 0.5 * len(raw) and len(raw) >= 40:
+            clean, origin = raw, "raw_fallback"
+            fallbacks += 1
+        boxes = word_boxes[i - 1] if i <= len(word_boxes) else []
+        table = detect_table(boxes, line_tol=3, min_gap_abs=6)
+        pages.append({
+            "page": i, "text": clean, "chars": len(clean), "origin": origin,
+            "hazards": {"table_like": table["table_like"], "formula_like": detect_formula(clean)},
+        })
+        if clean:
+            md_parts.append(clean)
+
+    md = "\n\n".join(md_parts)
+    txt = soft_clean(strip_markup(md))
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "doc_id": tri["sha256"][:16],
+        "source": {
+            "filename": tri["filename"],
+            "sha256": tri["sha256"],
+            "size_bytes": path.stat().st_size,
+            "source_url": None,
+            "ingested_at": now,
+        },
+        "rights": {"holder": RIGHTS_HOLDER, "license": None, "access": "machine-readable"},
+        "bibliographic": {
+            "title": tri.get("title"),
+            "title_source": tri.get("title_source"),
+            "author": tri.get("author"),
+            "publisher": None,
+            "year": None,
+            "isbn": find_isbn(txt),
+            "language": "ru",
+        },
+        "pipeline": {"stage": "extract_text", "method": "text_layer", "ocr": False, "processed_at": now},
+        "structure": {"toc": [{"level": l, "title": t, "page": p} for l, t, p in toc], "has_toc": bool(toc)},
+        "stats": {
+            "pages": page_count,
+            "chars": sum(p["chars"] for p in pages),
+            "words": len(txt.split()),
+            "empty_pages": sum(1 for p in pages if p["chars"] == 0),
+            "raw_fallback_pages": fallbacks,
+            "table_pages": [p["page"] for p in pages if p["hazards"]["table_like"]],
+            "formula_pages": [p["page"] for p in pages if p["hazards"]["formula_like"]],
+        },
+        "pages": pages,
+        "entities": [],
+        "links": [],
+    }
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "document.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    (out_dir / "book.md").write_text(md, encoding="utf-8")
+    (out_dir / "book.txt").write_text(txt, encoding="utf-8")
+    return record

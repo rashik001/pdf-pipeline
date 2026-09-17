@@ -1,0 +1,243 @@
+"""
+Локальный веб-интерфейс конвейера.
+Запуск:  python app.py     затем открыть http://127.0.0.1:8000
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import threading
+import traceback
+from pathlib import Path
+
+import uvicorn
+from fastapi import FastAPI, UploadFile, File
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+import core
+import ocr
+
+BASE = Path(__file__).parent
+UPLOADS = BASE / "data" / "uploads"
+OUT = BASE / "data" / "out"
+for d in (UPLOADS, OUT):
+    d.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="Конвейер машиночитаемых изданий")
+app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
+
+
+@app.middleware("http")
+async def no_cache(request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/static") or request.url.path == "/":
+        response.headers["Cache-Control"] = "no-store, must-revalidate"
+    return response
+
+JOBS: dict[str, dict] = {}     # doc_id -> состояние распознавания
+
+VERDICTS = {
+    "TEXT": {"label": "Текстовый PDF", "tone": "ok",
+             "next": "Текст извлечён, файлы готовы к скачиванию."},
+    "TEXT_BROKEN": {"label": "Текст повреждён", "tone": "warn",
+                    "next": "Текстовый слой есть, но нечитаемый. Распознаю заново."},
+    "SCAN": {"label": "Обычный скан", "tone": "warn",
+             "next": "Текстового слоя нет. Распознаю."},
+    "SCAN_HARD": {"label": "Тяжёлый скан", "tone": "hard",
+                  "next": "Плохое качество. Подбираю обработку под эту книгу."},
+    "IMAGES_ONLY": {"label": "Только изображения", "tone": "warn",
+                    "next": "Текстовых страниц нет — обложки, форзацы и иллюстрации. Распознавать нечего."},
+    "ERROR": {"label": "Ошибка", "tone": "hard", "next": "Файл обработать не удалось."},
+}
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return (BASE / "templates" / "index.html").read_text(encoding="utf-8")
+
+
+@app.post("/api/process")
+async def process(file: UploadFile = File(...)):
+    if not file.filename.lower().endswith(".pdf"):
+        return JSONResponse({"error": "Нужен файл PDF"}, status_code=400)
+
+    tmp = UPLOADS / f"_tmp_{file.filename}"
+    try:
+        with tmp.open("wb") as f:
+            shutil.copyfileobj(file.file, f)
+
+        tri = core.triage(tmp, original_name=file.filename)
+        doc_id = tri["sha256"][:16]
+        stored = UPLOADS / f"{doc_id}.pdf"
+        tmp.replace(stored)
+
+        info = VERDICTS.get(tri["verdict"], VERDICTS["ERROR"])
+        # способ обработки программа выбирает сама, пользователь ничего не выбирает:
+        # обычный скан — один проход (M2), тяжёлый или битый текстовый слой — с подбором (M3)
+        heavy = tri["verdict"] in ("SCAN_HARD", "TEXT_BROKEN")
+        will_ocr = tri["verdict"] in ("SCAN", "SCAN_HARD", "TEXT_BROKEN") and bool(tri.get("content_pages"))
+
+        result = {
+            "doc_id": doc_id,
+            "verdict": tri["verdict"],
+            "label": info["label"],
+            "tone": info["tone"],
+            "next": info["next"],
+            "reason": tri.get("reason", ""),
+            "filename": tri["filename"],
+            "title": tri.get("title"),
+            "pages": tri.get("pages"),
+            "size_mb": tri.get("size_mb"),
+            "text_ratio": tri.get("text_ratio"),
+            "dpi": tri.get("dpi"),
+            "midtone": tri.get("midtone"),
+            "sample": (tri.get("sample") or "")[:300],
+            "extracted": False,
+            "content_pages": tri.get("content_pages"),
+            "skipped_pages": tri.get("skipped_pages"),
+            "ocr_started": False,
+            "method": None,
+        }
+
+        d = OUT / doc_id
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "triage.json").write_text(
+            json.dumps(tri, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        if tri["verdict"] == "TEXT":
+            rec = core.extract_text(stored, d, tri)
+            result["extracted"] = True
+            result["method"] = "M1"
+            result["stats"] = rec["stats"]
+            result["next"] = (
+                f"Извлечено {rec['stats']['chars']:,} символов "
+                f"с {rec['stats']['pages']} страниц."
+            ).replace(",", " ")
+        elif will_ocr:
+            result["ocr_started"] = True
+            result["method"] = "M3" if heavy else "M2"
+            result["next"] = (
+                "Текстового слоя нет — запускаю распознавание с подбором обработки."
+                if heavy else "Текстового слоя нет — запускаю распознавание."
+            )
+            JOBS[doc_id] = {"state": "work", "msg": "запускаю", "done": 0, "total": 0}
+            threading.Thread(target=_run_ocr, args=(doc_id, heavy), daemon=True).start()
+
+        return result
+    except Exception as e:
+        traceback.print_exc()
+        return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+@app.get("/api/ocr-ready")
+def ocr_ready():
+    ok, why = ocr.tesseract_available()
+    return {"ok": ok, "why": why}
+
+
+def _run_ocr(doc_id: str, heavy: bool):
+    job = JOBS[doc_id]
+    try:
+        tri = json.loads((OUT / doc_id / "triage.json").read_text(encoding="utf-8"))
+        pdf = UPLOADS / f"{doc_id}.pdf"
+
+        def progress(msg, done, total):
+            job.update(state="work", msg=msg, done=done, total=total)
+
+        rec = ocr.ocr_document(pdf, OUT / doc_id, tri, heavy=heavy, progress=progress)
+        job.update(state="done", msg="готово", done=job.get("total", 0),
+                   stats=rec["stats"], pipeline={
+                       "preset_label": rec["pipeline"]["preset_label"],
+                       "calibration": rec["pipeline"]["calibration"],
+                   })
+    except Exception as e:
+        traceback.print_exc()
+        job.update(state="error", msg=f"{type(e).__name__}: {e}")
+
+
+@app.post("/api/ocr/{doc_id}")
+def start_ocr(doc_id: str, heavy: bool = True):
+    if not (OUT / doc_id / "triage.json").is_file():
+        return JSONResponse({"error": "Файл не найден"}, status_code=404)
+    job = JOBS.get(doc_id)
+    if job and job.get("state") == "work":
+        return job
+    JOBS[doc_id] = {"state": "work", "msg": "запускаю", "done": 0, "total": 0}
+    threading.Thread(target=_run_ocr, args=(doc_id, heavy), daemon=True).start()
+    return JOBS[doc_id]
+
+
+@app.get("/api/ocr/{doc_id}")
+def ocr_status(doc_id: str):
+    return JOBS.get(doc_id, {"state": "idle"})
+
+
+HISTORY_LIMIT = 40
+
+# Список читается интерфейсом раз в пару секунд, а document.json у толстой книги
+# весит под мегабайт. Разбирать их все каждый раз незачем: помню ответ по метке
+# времени файла, и перечитываю только изменившиеся.
+_OCR_FLAGS: dict[str, tuple[float, int, bool]] = {}
+
+
+@app.get("/api/history")
+def history():
+    items = []
+    # папок может быть много, а отдаём сорок — читаю только те, что отдаю
+    for d in sorted(OUT.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        if len(items) >= HISTORY_LIMIT:
+            break
+        f = d / "triage.json"
+        if not f.is_file():
+            continue
+        tri = json.loads(f.read_text(encoding="utf-8"))
+        info = VERDICTS.get(tri.get("verdict"), VERDICTS["ERROR"])
+        items.append({
+            "doc_id": d.name,
+            "filename": tri.get("filename"),
+            "pages": tri.get("pages"),
+            "verdict": tri.get("verdict"),
+            "label": info["label"],
+            "tone": info["tone"],
+            "extracted": (d / "book.txt").is_file(),
+            "ocr": _is_ocr(d),
+        })
+    return {"items": items}
+
+
+def _is_ocr(d: Path) -> bool:
+    f = d / "document.json"
+    try:
+        st = f.stat()
+    except OSError:
+        return False
+    cached = _OCR_FLAGS.get(d.name)
+    if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+        return cached[2]
+    try:
+        flag = bool(json.loads(f.read_text(encoding="utf-8"))["pipeline"].get("ocr"))
+    except Exception:
+        flag = False
+    _OCR_FLAGS[d.name] = (st.st_mtime, st.st_size, flag)
+    return flag
+
+
+@app.get("/download/{doc_id}/{fmt}")
+def download(doc_id: str, fmt: str):
+    names = {"txt": "book.txt", "md": "book.md", "json": "document.json", "triage": "triage.json"}
+    if fmt not in names:
+        return JSONResponse({"error": "Неизвестный формат"}, status_code=400)
+    path = OUT / doc_id / names[fmt]
+    if not path.is_file():
+        return JSONResponse({"error": "Файл не найден"}, status_code=404)
+    return FileResponse(path, filename=f"{doc_id}_{names[fmt]}", media_type="application/octet-stream")
+
+
+if __name__ == "__main__":
+    print("\n  Конвейер запущен:  http://127.0.0.1:8000\n  Остановить: Ctrl+C\n")
+    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")
