@@ -9,6 +9,17 @@
 
 Ничего не накопилось — следующая работа появится здесь до того, как получит номер версии.
 
+## [0.4.2] — 2026-09-17
+
+### Исправлено
+- Рамка невидимого слова в `book_searchable.pdf` (v0.4.1) иногда оказывалась
+  короче видимого текста — кегль подбирался по высоте буквы, а шрифт слоя
+  (DejaVu Sans) у́же многих шрифтов настоящих изданий, разница нарастала с
+  длиной слова. Теперь кегль подбирается по ширине, которую для слова
+  измерил Tesseract — как и делает любой нормальный сэндвич-PDF.
+
+Разбор — `CHECKLIST.md`, раздел «Рамка слова была короче видимого текста».
+
 ## [0.4.1] — 2026-09-17
 
 ### Исправлено
@@ -103,7 +114,8 @@
   (`run.command` / `run.bat`), сам находит подходящий Python (3.10+) и
   ставит зависимости при первом запуске.
 
-[Unreleased]: https://github.com/rashik001/pdf-pipeline/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/rashik001/pdf-pipeline/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/rashik001/pdf-pipeline/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/rashik001/pdf-pipeline/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/rashik001/pdf-pipeline/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/rashik001/pdf-pipeline/compare/v0.2.0...v0.3.0
