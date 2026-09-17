@@ -111,6 +111,7 @@ async def process(file: UploadFile = File(...)):
             result["extracted"] = True
             result["method"] = "M1"
             result["stats"] = rec["stats"]
+            result["review"] = rec.get("review")
             result["next"] = (
                 f"Извлечено {rec['stats']['chars']:,} символов "
                 f"с {rec['stats']['pages']} страниц."
@@ -151,7 +152,7 @@ def _run_ocr(doc_id: str, heavy: bool):
 
         rec = ocr.ocr_document(pdf, OUT / doc_id, tri, heavy=heavy, progress=progress)
         job.update(state="done", msg="готово", done=job.get("total", 0),
-                   stats=rec["stats"], pipeline={
+                   stats=rec["stats"], review=rec.get("review"), pipeline={
                        "preset_label": rec["pipeline"]["preset_label"],
                        "calibration": rec["pipeline"]["calibration"],
                        "searchable_pdf": rec["pipeline"]["searchable_pdf"],
@@ -183,7 +184,7 @@ HISTORY_LIMIT = 40
 # Список читается интерфейсом раз в пару секунд, а document.json у толстой книги
 # весит под мегабайт. Разбирать их все каждый раз незачем: помню ответ по метке
 # времени файла, и перечитываю только изменившиеся.
-_OCR_FLAGS: dict[str, tuple[float, int, bool]] = {}
+_DOC_FLAGS: dict[str, tuple[float, int, dict]] = {}
 
 
 @app.get("/api/history")
@@ -198,6 +199,7 @@ def history():
             continue
         tri = json.loads(f.read_text(encoding="utf-8"))
         info = VERDICTS.get(tri.get("verdict"), VERDICTS["ERROR"])
+        flags = _doc_flags(d)
         items.append({
             "doc_id": d.name,
             "filename": tri.get("filename"),
@@ -206,33 +208,40 @@ def history():
             "label": info["label"],
             "tone": info["tone"],
             "extracted": (d / "book.txt").is_file(),
-            "ocr": _is_ocr(d),
+            "ocr": flags["ocr"],
             "pdf": (d / "book_searchable.pdf").is_file(),
+            "needs_review": flags["needs_review"],
         })
     return {"items": items}
 
 
-def _is_ocr(d: Path) -> bool:
+def _doc_flags(d: Path) -> dict:
+    """ocr / needs_review из document.json — читается один раз и кешируется по метке файла."""
+    empty = {"ocr": False, "needs_review": False}
     f = d / "document.json"
     try:
         st = f.stat()
     except OSError:
-        return False
-    cached = _OCR_FLAGS.get(d.name)
+        return empty
+    cached = _DOC_FLAGS.get(d.name)
     if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
         return cached[2]
     try:
-        flag = bool(json.loads(f.read_text(encoding="utf-8"))["pipeline"].get("ocr"))
+        doc = json.loads(f.read_text(encoding="utf-8"))
+        flags = {
+            "ocr": bool((doc.get("pipeline") or {}).get("ocr")),
+            "needs_review": bool((doc.get("review") or {}).get("needs_review")),
+        }
     except Exception:
-        flag = False
-    _OCR_FLAGS[d.name] = (st.st_mtime, st.st_size, flag)
-    return flag
+        flags = empty
+    _DOC_FLAGS[d.name] = (st.st_mtime, st.st_size, flags)
+    return flags
 
 
 @app.get("/download/{doc_id}/{fmt}")
 def download(doc_id: str, fmt: str):
     names = {"txt": "book.txt", "md": "book.md", "json": "document.json", "triage": "triage.json",
-             "pdf": "book_searchable.pdf"}
+             "pdf": "book_searchable.pdf", "review": "review.md"}
     if fmt not in names:
         return JSONResponse({"error": "Неизвестный формат"}, status_code=400)
     path = OUT / doc_id / names[fmt]

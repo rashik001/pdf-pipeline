@@ -140,6 +140,7 @@ def collect_registry() -> list[dict]:
         bib = doc.get("bibliographic") or {}
         stats = doc.get("stats") or {}
         pipe = doc.get("pipeline") or {}
+        review = doc.get("review") or {}
 
         rows.append({
             "doc_id": d.name,
@@ -162,6 +163,8 @@ def collect_registry() -> list[dict]:
             "страниц_с_формулами": len(stats.get("formula_pages") or []),
             "слов_под_вопросом": len(stats.get("weak_words") or []),
             "текст_готов": "да" if (d / "book.txt").is_file() else "нет",
+            "нужна_проверка": "да" if review.get("needs_review") else ("нет" if doc else ""),
+            "причины_проверки": "; ".join(review.get("reasons") or []),
             "sha256": tri.get("sha256"),
             "обработано": pipe.get("processed_at") or "",
         })

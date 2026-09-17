@@ -604,6 +604,107 @@ def triage(path: Path, original_name: str | None = None) -> dict:
         doc.close()
 
 
+# --- отчёт для человека: что проверить перед публикацией -------------------
+#
+# Таблицы, формулы, слабые слова программа находит сама, но раньше эта
+# информация жила только в document.json, который никто не открывает
+# вручную. Для реального сайта мало «программа сделала, что могла» — нужно
+# явно показать человеку, куда посмотреть, прежде чем публиковать. Отчёт
+# не пытается угадать точнее в сомнительных местах (это и есть риск внести
+# новую ошибку вместо старой) — он честно перечисляет, где сама программа
+# не уверена, и оставляет решение человеку. Работает на общей схеме
+# document.json, одинаково после M1 и после M2/M3.
+
+REVIEW_CONF_THRESHOLD = 85.0   # средняя уверенность книги ниже этого — стоит проверить
+
+
+def build_review_report(record: dict) -> dict:
+    """
+    Возвращает {"needs_review": bool, "reasons": [...], "markdown": "..."}.
+    reasons — короткие строки для машины (реестр, интерфейс), markdown —
+    читаемый файл review.md с постраничными деталями.
+    """
+    pages = record.get("pages") or []
+    stats = record.get("stats") or {}
+    title = (record.get("bibliographic") or {}).get("title") or (record.get("source") or {}).get("filename", "")
+
+    table_pages = [p["page"] for p in pages if (p.get("hazards") or {}).get("table_like")]
+    formula_pages = [p["page"] for p in pages if (p.get("hazards") or {}).get("formula_like")]
+    fallback_pages = [p["page"] for p in pages if p.get("origin") == "raw_fallback"]
+    weak_words = stats.get("weak_words") or []
+    weak_pages = stats.get("weak_pages") or []
+    mean_conf = stats.get("mean_conf")
+
+    reasons = []
+    if table_pages:
+        reasons.append(f"таблицы на {len(table_pages)} стр.")
+    if formula_pages:
+        reasons.append(f"формулы на {len(formula_pages)} стр.")
+    if fallback_pages:
+        reasons.append(f"сырое извлечение вместо разметки на {len(fallback_pages)} стр.")
+    if weak_words:
+        reasons.append(f"слов с низкой уверенностью: {len(weak_words)}")
+    if weak_pages:
+        reasons.append(f"страниц с низкой уверенностью: {len(weak_pages)}")
+    if mean_conf is not None and mean_conf < REVIEW_CONF_THRESHOLD:
+        reasons.append(f"средняя уверенность распознавания {mean_conf}% — ниже {REVIEW_CONF_THRESHOLD:.0f}%")
+
+    needs_review = bool(reasons)
+
+    lines = [f"# Что проверить перед публикацией — «{title}»", ""]
+    if needs_review:
+        lines.append("**Нужна проверка человеком.** Причины:")
+        lines += [f"- {r}" for r in reasons]
+    else:
+        lines.append(
+            "Программа не нашла мест, которые сама считает сомнительными. Это не "
+            "гарантия отсутствия ошибок — распознавание никогда не бывает стопроцентным, "
+            "— но явных поводов для проверки не найдено.")
+    lines.append("")
+
+    if table_pages:
+        lines += ["## Таблицы", "",
+                   "Структуру (строки, столбцы) программа не восстанавливает — только "
+                   "замечает, что таблица есть, чтобы не выдать искажённый порядок текста "
+                   "за надёжный. Смотреть по оригиналу: " + ", ".join(f"стр. {p}" for p in table_pages),
+                   ""]
+    if formula_pages:
+        lines += ["## Формулы", "",
+                   "После Tesseract формула — каша из случайных символов, ей нельзя "
+                   "доверять даже частично. Страницы: " + ", ".join(f"стр. {p}" for p in formula_pages),
+                   ""]
+    if fallback_pages:
+        lines += ["## Сырое извлечение вместо разметки", "",
+                   "Разметчик отдал подозрительно мало текста для этой страницы, подставлен "
+                   "сырой текст без структуры — могли потеряться заголовки. Страницы: "
+                   + ", ".join(f"стр. {p}" for p in fallback_pages), ""]
+    if weak_words:
+        lines += ["## Слова с низкой уверенностью", "",
+                   "Отдельные слова, не вся страница целиком — страница может читаться "
+                   "хорошо в среднем, а конкретное слово внутри плохо.", ""]
+        by_page: dict = {}
+        for w in weak_words:
+            by_page.setdefault(w.get("page"), []).append(w)
+        for pg in sorted(by_page, key=lambda x: (x is None, x)):
+            words = ", ".join(f"«{w['text']}» ({w['conf']:.0f}%)" for w in by_page[pg])
+            lines.append(f"- стр. {pg}: {words}")
+        lines.append("")
+
+    fixes = stats.get("roman_numeral_fixes") or []
+    homoglyphs = stats.get("homoglyph_fixes") or 0
+    if fixes or homoglyphs:
+        lines += ["## Что программа исправила сама", "",
+                   "Для прозрачности, не для проверки — эти правки уже подтверждены "
+                   "отдельным перечитыванием с ограниченным алфавитом.", ""]
+        if homoglyphs:
+            lines.append(f"- гомоглифов (кириллица/латиница) исправлено: {homoglyphs}")
+        for f in fixes:
+            lines.append(f"- стр. {f['page']}: «{f['before']}» → «{f['after']}» (римская цифра)")
+        lines.append("")
+
+    return {"needs_review": needs_review, "reasons": reasons, "markdown": "\n".join(lines)}
+
+
 def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
     """M1. Извлечение текста из PDF с текстовым слоем."""
     import pymupdf4llm
@@ -697,8 +798,12 @@ def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
         "links": [],
     }
 
+    review = build_review_report(record)
+    record["review"] = {"needs_review": review["needs_review"], "reasons": review["reasons"]}
+
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "document.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     (out_dir / "book.md").write_text(md, encoding="utf-8")
     (out_dir / "book.txt").write_text(txt, encoding="utf-8")
+    (out_dir / "review.md").write_text(review["markdown"], encoding="utf-8")
     return record

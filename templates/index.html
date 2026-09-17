@@ -147,6 +147,17 @@ function metric(k, v) {
     `<div class="metric"><div class="k">${k}</div><div class="v">${v}</div></div>`;
 }
 
+function reviewBannerHtml(review, docId) {
+  if (!review || !review.needs_review) return '';
+  const items = (review.reasons || []).map(r => `<li>${esc(r)}</li>`).join('');
+  return `<div class="review-banner">
+    <div class="title">⚠ Нужна проверка человеком перед публикацией</div>
+    <div class="mini" style="color:inherit">Программа сама не уверена в этих местах — не пытается угадать, а помечает:</div>
+    <ul>${items}</ul>
+    <a class="btn" href="/download/${docId}/review">Скачать отчёт review.md</a>
+  </div>`;
+}
+
 function ocrBlockHtml(d, j) {
   // j — последний известный ответ /api/ocr/<doc_id>, может быть ещё не пришедшим
   if (!j || j.state === 'work') {
@@ -183,7 +194,8 @@ function ocrBlockHtml(d, j) {
       <a class="btn" href="/download/${d.doc_id}/json">document.json</a>
       ${pdfBtn}
     </div>${hasPdf ? `<div class="mini" style="margin-top:8px">PDF — оригинальные страницы плюс невидимый текстовый слой:
-      открывается программами экранного доступа и ищется как обычный текст.</div>` : ''}${table}`;
+      открывается программами экранного доступа и ищется как обычный текст.</div>` : ''}${table}
+    ${reviewBannerHtml(j.review, d.doc_id)}`;
 }
 
 function cardHtml(item) {
@@ -251,6 +263,7 @@ function cardHtml(item) {
       <div class="next">${esc(d.next)}</div>
       ${sample}
       ${btns}
+      ${d.extracted ? reviewBannerHtml(d.review, d.doc_id) : ''}
       ${warn}
       ${failed}
     </div>`;
@@ -289,10 +302,10 @@ async function loadHistory() {
       <tr><th>Файл</th><th>Тип</th><th>Стр.</th><th>Файлы</th></tr>
       ${d.items.map(i => `<tr>
         <td>${esc(i.filename)}</td>
-        <td><span class="tag ${i.tone}">${esc(i.label)}</span></td>
+        <td><span class="tag ${i.tone}">${esc(i.label)}</span>${i.needs_review ? ' <span class="tag hard" title="Нужна проверка перед публикацией">⚠ проверка</span>' : ''}</td>
         <td>${i.pages || '—'}</td>
         <td>${i.extracted
-          ? `<a class="btn" href="/download/${i.doc_id}/txt">TXT</a>${i.pdf ? ` <a class="btn" href="/download/${i.doc_id}/pdf">PDF</a>` : ''}${i.ocr ? ' <span class="mini">распознано</span>' : ''}`
+          ? `<a class="btn" href="/download/${i.doc_id}/txt">TXT</a>${i.pdf ? ` <a class="btn" href="/download/${i.doc_id}/pdf">PDF</a>` : ''}${i.needs_review ? ` <a class="btn" href="/download/${i.doc_id}/review">review.md</a>` : ''}${i.ocr ? ' <span class="mini">распознано</span>' : ''}`
           : '<span class="mini">ждёт распознавания</span>'}</td>
       </tr>`).join('')}
     </table>`;
