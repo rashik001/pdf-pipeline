@@ -734,25 +734,42 @@ def build_review_report(record: dict) -> dict:
     if weak_words:
         lines += ["## Слова с низкой уверенностью", "",
                    "Отдельные слова, не вся страница целиком — страница может читаться "
-                   "хорошо в среднем, а конкретное слово внутри плохо.", ""]
+                   "хорошо в среднем, а конкретное слово внутри плохо. Каждое уже "
+                   "перечитано отдельно на увеличенной картинке без соседних слов; там, "
+                   "где перечит дал другой результат увереннее прежнего, вариант показан "
+                   "рядом — это не замена текста, а подсказка, что посмотреть в оригинале.",
+                   ""]
         by_page: dict = {}
         for w in weak_words:
             by_page.setdefault(w.get("page"), []).append(w)
         for pg in sorted(by_page, key=lambda x: (x is None, x)):
-            words = ", ".join(f"«{w['text']}» ({w['conf']:.0f}%)" for w in by_page[pg])
-            lines.append(f"- стр. {pg}: {words}")
+            parts = []
+            for w in by_page[pg]:
+                s = f"«{w['text']}» ({w['conf']:.0f}%)"
+                if w.get("recheck_text"):
+                    s += f" — при перечите: «{w['recheck_text']}» ({w['recheck_conf']:.0f}%)"
+                if w.get("easyocr_text"):
+                    s += f" — по второму движку (EasyOCR): «{w['easyocr_text']}» ({w['easyocr_conf']:.0f}%)"
+                if w.get("engines_agree"):
+                    s += " — 🔸 два независимых движка сошлись на одном варианте, стоит взглянуть в первую очередь"
+                parts.append(s)
+            lines.append(f"- стр. {pg}: {', '.join(parts)}")
         lines.append("")
 
     fixes = stats.get("roman_numeral_fixes") or []
     homoglyphs = stats.get("homoglyph_fixes") or 0
-    if fixes or homoglyphs:
-        lines += ["## Что программа исправила сама", "",
+    confirmed = stats.get("confirmed_weak_words") or 0
+    if fixes or homoglyphs or confirmed:
+        lines += ["## Что программа проверила и исправила сама", "",
                    "Для прозрачности, не для проверки — эти правки уже подтверждены "
-                   "отдельным перечитыванием с ограниченным алфавитом.", ""]
+                   "отдельным перечитыванием.", ""]
         if homoglyphs:
             lines.append(f"- гомоглифов (кириллица/латиница) исправлено: {homoglyphs}")
         for f in fixes:
             lines.append(f"- стр. {f['page']}: «{f['before']}» → «{f['after']}» (римская цифра)")
+        if confirmed:
+            lines.append(f"- слов было под вопросом, но перечит на увеличенной картинке "
+                          f"совпал с уже распознанным и снял вопрос: {confirmed}")
         lines.append("")
 
     return {"needs_review": needs_review, "tier": tier, "reasons": reasons, "markdown": "\n".join(lines)}

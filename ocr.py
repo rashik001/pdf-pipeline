@@ -297,9 +297,9 @@ def find_roman_risks(boxes: list[dict]) -> list[dict]:
     return risks
 
 
-def recheck_roman(page, box: dict, px_scale: float) -> str | None:
-    """Пересчитывает один фрагмент отдельно, с латиницей вместо общего алфавита."""
-    pad = 6
+def _crop_region(page, box: dict, px_scale: float, pad: int = 6, dpi: int = 900) -> np.ndarray | None:
+    """Вырезает и сильно увеличивает картинку под одним распознанным словом,
+    в координатах исходной (непреобразованной) страницы."""
     x = box["left"] / px_scale
     y = box["top"] / px_scale
     w = box["width"] / px_scale
@@ -308,13 +308,94 @@ def recheck_roman(page, box: dict, px_scale: float) -> str | None:
     rect = pymupdf.Rect((x - pad) * scale, (y - pad) * scale,
                          (x + w + pad) * scale, (y + h + pad) * scale)
     try:
-        pix = page.get_pixmap(dpi=900, clip=rect, colorspace=pymupdf.csGRAY)
+        pix = page.get_pixmap(dpi=dpi, clip=rect, colorspace=pymupdf.csGRAY)
     except Exception:
         return None
-    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+    return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+
+
+def recheck_roman(page, box: dict, px_scale: float) -> str | None:
+    """Пересчитывает один фрагмент отдельно, с латиницей вместо общего алфавита."""
+    arr = _crop_region(page, box, px_scale)
+    if arr is None:
+        return None
     r = run_tesseract(arr, lang="eng", psm="7")
     candidate = r["text"].strip()
     return candidate if ROMAN_VALID.match(candidate) else None
+
+
+# Слабое слово перечитывается на чистой увеличенной картинке без соседей,
+# которые на полной странице могли сбить сегментацию (табличная линейка
+# рядом, край иллюстрации). В отличие от римских цифр, алфавит тут сузить
+# нельзя — заранее неизвестно, что это за слово, поэтому результат не
+# подставляется в текст молча. Он либо подтверждает уже прочитанное (тогда
+# тревогу можно снять — то же слово, но теперь увереннее), либо не совпадает
+# с исходным (тогда книге не о чем врать: оставляем как было, а несовпадающий
+# вариант — доп. подсказка человеку в review.md, не замена текста).
+RECHECK_CONFIRM_CONF = 70   # перечит увереннее этого и совпал — считаем подтверждённым
+RECHECK_HINT_CONF = 50      # разошёлся, но перечит увереннее этого — стоит показать как подсказку;
+                             # ниже — сам перечит тоже гадание, показывать нечего
+
+
+# --- второй независимый движок для слов, которые Tesseract не смог перечитать сам ---
+#
+# EasyOCR — необязательная зависимость: тянет PyTorch (~600 МБ на диск,
+# ~1 ГБ памяти при инициализации), поэтому не в requirements.txt и не
+# ставится сама по себе. Кто не поставил и не включил — работает как раньше,
+# ни лишнего веса, ни лишнего времени. Кто поставил — получает второй,
+# независимо устроенный движок как ещё один голос для слов, которые
+# перечит тем же Tesseract на чистой картинке не спас (см. recheck_weak_word).
+# Иногда совпадает с Tesseract (сильное подтверждение — два разных механизма
+# согласились), иногда даёт лучший результат, иногда худший — не замена,
+# второй голос, решение по-прежнему за человеком.
+#
+# Включается переменной окружения — не полагаемся только на «pip install
+# нашёлся»: сам прогон на этом движке заметно медленнее (секунды на слово,
+# не доли секунды у Tesseract). Человек мог поставить easyocr для чего-то
+# другого — не должен молча получить резко замедлившееся распознавание
+# книг, если сам этого не просил.
+EASYOCR_ENABLED = os.environ.get("PDF_PIPELINE_EASYOCR") == "1"
+_easyocr_reader = None
+_easyocr_unavailable = False
+
+
+def _get_easyocr_reader():
+    global _easyocr_reader, _easyocr_unavailable
+    if not EASYOCR_ENABLED or _easyocr_unavailable:
+        return None
+    if _easyocr_reader is None:
+        try:
+            import easyocr
+            _easyocr_reader = easyocr.Reader(["ru", "en"], gpu=False, verbose=False)
+        except Exception:
+            _easyocr_unavailable = True
+            return None
+    return _easyocr_reader
+
+
+def recheck_weak_word_easyocr(arr: np.ndarray) -> dict | None:
+    """
+    Второе мнение через EasyOCR по той же вырезанной картинке, что уже
+    прошла через recheck_weak_word. Возвращает {"text", "conf"} (0..100,
+    приведено к той же шкале, что у Tesseract) или None, если EasyOCR
+    выключен/не поставлен/ничего не увидел.
+    """
+    reader = _get_easyocr_reader()
+    if reader is None:
+        return None
+    try:
+        result = reader.readtext(arr, detail=1)
+    except Exception:
+        return None
+    if not result:
+        return None
+    # склеиваем все найденные фрагменты через пробел — EasyOCR иногда режет
+    # одно слово на несколько кусков там, где Tesseract видел его целиком
+    text = " ".join(t for (_, t, _) in result if t.strip())
+    if not text:
+        return None
+    conf = sum(c for (_, _, c) in result) / len(result) * 100.0
+    return {"text": text, "conf": round(conf, 1)}
 
 
 def fix_roman_numerals(doc, page, page_text: str, boxes: list[dict] | None,
@@ -348,7 +429,9 @@ def find_weak_words(boxes: list[dict] | None) -> list[dict]:
     """
     if not boxes:
         return []
-    return [{"text": b["text"], "conf": b["conf"]} for b in boxes
+    return [{"text": b["text"], "conf": b["conf"],
+              "left": b["left"], "top": b["top"], "width": b["width"], "height": b["height"]}
+            for b in boxes
             if b["conf"] < WEAK_WORD_CONF and len(b["text"].strip(_STRIP)) >= WEAK_WORD_MIN_LEN]
 
 
@@ -595,6 +678,7 @@ def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
                 preset = calibration["chosen"]
 
             pages, retried, fixes_total, roman_fixes, weak_words_all = [], 0, 0, [], []
+            confirmed_weak_words = 0
             pages_layout: dict[int, tuple[list[dict], float]] = {}   # для текстового слоя PDF
             done = 0
             first_boxes = None      # слова первой содержательной страницы — для названия
@@ -653,6 +737,56 @@ def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
                     table = core.detect_table(best["boxes"])
                     formula = core.detect_formula(page_text)
                     weak_words = find_weak_words(best["boxes"])
+
+                    # перечит каждого слабого слова отдельно, на чистой увеличенной
+                    # картинке без соседей — на полной странице сегментацию мог сбить
+                    # край таблицы или иллюстрации рядом. Ничего не подставляется в
+                    # текст молча: совпал перечит увереннее прежнего — снимаем слово
+                    # из списка (подтверждено независимо), разошёлся — оставляем как
+                    # было, дополнительно показываем человеку второй вариант.
+                    #
+                    # EasyOCR (если включён) пробуется вторым шагом, только для того,
+                    # что Tesseract-перечит не подтвердил — не на каждое слабое слово
+                    # подряд, он на порядок медленнее, экономим время намеренно.
+                    if px_scale and weak_words:
+                        still_weak = []
+                        for w in weak_words:
+                            orig = w["text"].strip(_STRIP)
+                            arr = _crop_region(doc[page_no], w, px_scale)
+                            confirmed = False
+                            if arr is not None:
+                                rt = run_tesseract(arr, lang=LANG, psm="7")
+                                rc_text = rt["text"].strip()
+                                if rc_text and rc_text.strip(_STRIP) == orig and rt["conf"] >= RECHECK_CONFIRM_CONF:
+                                    confirmed_weak_words += 1
+                                    confirmed = True
+                                elif (rc_text and rc_text.strip(_STRIP) not in ("", orig)
+                                        and rt["conf"] > w["conf"] and rt["conf"] >= RECHECK_HINT_CONF):
+                                    w["recheck_text"] = rc_text
+                                    w["recheck_conf"] = rt["conf"]
+
+                                if not confirmed and EASYOCR_ENABLED:
+                                    eo = recheck_weak_word_easyocr(arr)
+                                    if eo:
+                                        eo_norm = eo["text"].strip(_STRIP)
+                                        if eo_norm == orig and eo["conf"] >= RECHECK_CONFIRM_CONF:
+                                            confirmed_weak_words += 1
+                                            confirmed = True
+                                        elif eo_norm not in ("", orig) and eo["conf"] >= RECHECK_HINT_CONF:
+                                            w["easyocr_text"] = eo["text"]
+                                            w["easyocr_conf"] = eo["conf"]
+
+                                # Два независимо устроенных движка сами, порознь, пришли
+                                # к одному и тому же варианту — самое сильное подтверждение,
+                                # какое тут вообще можно получить без человека. Текст всё
+                                # равно не трогаем — только выделяем эту находку в отчёте.
+                                if (w.get("recheck_text") and w.get("easyocr_text")
+                                        and w["recheck_text"].strip(_STRIP) == w["easyocr_text"].strip(_STRIP)):
+                                    w["engines_agree"] = True
+                            if not confirmed:
+                                still_weak.append(w)
+                        weak_words = still_weak
+
                     for w in weak_words:
                         w["page"] = page_no + 1
                     weak_words_all.extend(weak_words)
@@ -735,6 +869,7 @@ def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
                 "homoglyph_fixes": fixes_total,
                 "roman_numeral_fixes": roman_fixes,
                 "weak_words": weak_words_all[:50],  # ограничиваю, чтобы не раздувать документ
+                "confirmed_weak_words": confirmed_weak_words,  # перечитаны отдельно и подтверждены — тревога снята
                 "table_pages": [p["page"] for p in pages if p["hazards"]["table_like"]],
                 "formula_pages": [p["page"] for p in pages if p["hazards"]["formula_like"]],
                 "weak_pages": weak,
