@@ -758,12 +758,16 @@ def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
         except Exception as e:
             record["pipeline"]["searchable_pdf_error"] = f"{type(e).__name__}: {e}"
 
+        review = core.build_review_report(record)
+        record["review"] = {"needs_review": review["needs_review"], "reasons": review["reasons"]}
+
         (out_dir / "document.json").write_text(
             json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
         (out_dir / "book.txt").write_text(text, encoding="utf-8")
         (out_dir / "book.md").write_text(
             "\n\n".join(f"<!-- страница {p['page']} -->\n\n{p['text']}" for p in pages if p["text"]),
             encoding="utf-8")
+        (out_dir / "review.md").write_text(review["markdown"], encoding="utf-8")
         return record
     finally:
         doc.close()
