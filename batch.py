@@ -163,12 +163,48 @@ def collect_registry() -> list[dict]:
             "страниц_с_формулами": len(stats.get("formula_pages") or []),
             "слов_под_вопросом": len(stats.get("weak_words") or []),
             "текст_готов": "да" if (d / "book.txt").is_file() else "нет",
-            "нужна_проверка": "да" if review.get("needs_review") else ("нет" if doc else ""),
+            "уровень_проверки": review.get("tier") or ("" if not doc else "чисто"),
             "причины_проверки": "; ".join(review.get("reasons") or []),
             "sha256": tri.get("sha256"),
             "обработано": pipe.get("processed_at") or "",
         })
     return rows
+
+
+def write_review_queue(rows: list[dict]) -> Path:
+    """
+    Единый список приоритетов по всему корпусу — не тысяча отдельных
+    review.md, которые никто не откроет по одному, а один ранжированный
+    список: сначала «срочно», по нему работать в первую очередь; «стоит
+    посмотреть» — россыпью, когда будет время, не обязательно всё подряд;
+    «чисто» — просто число, спорить не с чем.
+    """
+    reviewed = [r for r in rows if r.get("уровень_проверки")]
+    urgent = [r for r in reviewed if r["уровень_проверки"] == "срочно"]
+    minor = [r for r in reviewed if r["уровень_проверки"] == "стоит_посмотреть"]
+    clean = [r for r in reviewed if r["уровень_проверки"] == "чисто"]
+
+    lines = [f"# Очередь на проверку — {len(reviewed)} изданий", "",
+             f"🔴 срочно: {len(urgent)}  ·  🟡 стоит посмотреть: {len(minor)}  ·  🟢 чисто: {len(clean)}", ""]
+
+    if urgent:
+        lines += ["## 🔴 Срочно — начать отсюда", ""]
+        for r in urgent:
+            lines.append(f"- **{r['название'] or r['файл']}** (`{r['doc_id']}`) — {r['причины_проверки']}")
+        lines.append("")
+
+    if minor:
+        lines += ["## 🟡 Стоит посмотреть — не горит, можно выборочно", ""]
+        for r in minor:
+            lines.append(f"- {r['название'] or r['файл']} (`{r['doc_id']}`) — {r['причины_проверки']}")
+        lines.append("")
+
+    if clean:
+        lines += [f"## 🟢 Чисто — {len(clean)} изданий, без явных поводов для проверки", ""]
+
+    path = BASE / "data" / "review_queue.md"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
 
 
 def write_registry(rows: list[dict]) -> tuple[Path, Path]:
@@ -209,9 +245,11 @@ def main() -> int:
     if args.registry:
         rows = collect_registry()
         csv_path, json_path = write_registry(rows)
+        queue_path = write_review_queue(rows)
         print(f"Реестр пересобран: {len(rows)} изданий")
         print(f"  {csv_path}")
         print(f"  {json_path}")
+        print(f"  {queue_path}")
         return 0
 
     if not args.folder:
@@ -275,6 +313,9 @@ def main() -> int:
 
     rows = collect_registry()
     csv_path, json_path = write_registry(rows)
+    queue_path = write_review_queue(rows)
+    urgent = sum(1 for r in rows if r.get("уровень_проверки") == "срочно")
+    minor = sum(1 for r in rows if r.get("уровень_проверки") == "стоит_посмотреть")
 
     print()
     print(f"Готово за {time.time() - started:.0f}с: " +
@@ -282,6 +323,9 @@ def main() -> int:
     print(f"В реестре изданий: {len(rows)}")
     print(f"  {csv_path}")
     print(f"  {json_path}")
+    if urgent or minor:
+        print(f"\nОчередь на проверку: 🔴 срочно — {urgent}, 🟡 стоит посмотреть — {minor}")
+        print(f"  {queue_path}")
     if not args.ocr and any(r["вердикт"] in ("обычный скан", "тяжёлый скан", "текст повреждён")
                             for r in rows):
         print("\nЧасть изданий — сканы, текста у них пока нет."

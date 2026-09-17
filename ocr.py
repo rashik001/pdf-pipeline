@@ -759,7 +759,7 @@ def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
             record["pipeline"]["searchable_pdf_error"] = f"{type(e).__name__}: {e}"
 
         review = core.build_review_report(record)
-        record["review"] = {"needs_review": review["needs_review"], "reasons": review["reasons"]}
+        record["review"] = {"needs_review": review["needs_review"], "tier": review["tier"], "reasons": review["reasons"]}
 
         (out_dir / "document.json").write_text(
             json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
