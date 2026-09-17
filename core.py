@@ -54,7 +54,21 @@ _HYPHEN_KEEP = {
 
 
 def soft_clean(text: str) -> str:
-    text = text.replace("\u00ad", "")
+    # \u041c\u044f\u0433\u043a\u0438\u0439 \u043f\u0435\u0440\u0435\u043d\u043e\u0441 (U+00AD) \u2014 \u0441\u0438\u043c\u0432\u043e\u043b \u043f\u043e \u043e\u043f\u0440\u0435\u0434\u0435\u043b\u0435\u043d\u0438\u044e \u043d\u0435\u0432\u0438\u0434\u0438\u043c\u044b\u0439, \u043e\u0442\u043c\u0435\u0447\u0430\u0435\u0442
+    # \u043c\u0435\u0441\u0442\u043e \u0432\u043e\u0437\u043c\u043e\u0436\u043d\u043e\u0433\u043e \u043f\u0435\u0440\u0435\u043d\u043e\u0441\u0430, \u0430 \u043d\u0435 \u043d\u0430\u0441\u0442\u043e\u044f\u0449\u0438\u0439 \u0434\u0435\u0444\u0438\u0441. \u0423 PDF \u0441 \u0442\u0435\u043a\u0441\u0442\u043e\u0432\u044b\u043c
+    # \u0441\u043b\u043e\u0435\u043c \u043e\u0442 \u0441\u0442\u043e\u0440\u043e\u043d\u043d\u0435\u0433\u043e OCR (\u043d\u0430\u043f\u0440\u0438\u043c\u0435\u0440, producer: ABBYY FineReader) \u043e\u043d
+    # \u0441\u0442\u043e\u0438\u0442 \u0431\u0443\u043a\u0432\u0430\u043b\u044c\u043d\u043e \u043d\u0430 \u043a\u0430\u0436\u0434\u043e\u043c \u0441\u043b\u043e\u0433\u0435, \u043d\u0435\u0437\u0430\u0432\u0438\u0441\u0438\u043c\u043e \u043e\u0442 \u0442\u043e\u0433\u043e, \u043f\u0435\u0440\u0435\u043d\u0435\u0441\u043b\u0430\u0441\u044c
+    # \u0441\u0442\u0440\u043e\u043a\u0430 \u043d\u0430 \u0441\u0430\u043c\u043e\u043c \u0434\u0435\u043b\u0435 \u0438\u043b\u0438 \u043d\u0435\u0442. \u0421\u0430\u043c pymupdf4llm \u0435\u0433\u043e \u043d\u0435 \u043f\u043e\u043d\u0438\u043c\u0430\u0435\u0442 \u2014 \u043f\u0440\u0438
+    # \u0441\u043a\u043b\u0435\u0439\u043a\u0435 \u0430\u0431\u0437\u0430\u0446\u0430 \u0432 \u043e\u0434\u043d\u0443 \u0441\u0442\u0440\u043e\u043a\u0443 \u043c\u0435\u043d\u044f\u0435\u0442 \u043f\u0435\u0440\u0435\u043d\u043e\u0441 \u0441\u0442\u0440\u043e\u043a\u0438 \u043d\u0430 \u043f\u0440\u043e\u0431\u0435\u043b, \u043d\u043e
+    # \u043c\u044f\u0433\u043a\u0438\u0439 \u043f\u0435\u0440\u0435\u043d\u043e\u0441 \u0440\u044f\u0434\u043e\u043c \u043d\u0435 \u0442\u0440\u043e\u0433\u0430\u0435\u0442, \u0438 \u0441\u043b\u043e\u0432\u043e, \u0440\u0430\u0437\u043e\u0440\u0432\u0430\u043d\u043d\u043e\u0435 \u043d\u0430 \u043a\u043e\u043d\u0446\u0435
+    # \u0441\u0442\u0440\u043e\u043a\u0438, \u0440\u0430\u0441\u043f\u0430\u0434\u0430\u0435\u0442\u0441\u044f \u043d\u0430 \u0434\u0432\u0430 \u0433\u043e\u0442\u043e\u0432\u044b\u0445 \u0441\u043b\u043e\u0432\u0430 \u0441 \u043f\u0440\u043e\u0431\u0435\u043b\u043e\u043c \u043f\u043e\u0441\u0435\u0440\u0435\u0434\u0438\u043d\u0435:
+    # \u00ab\u0447\u0442\u043e\xad \u0431\u044b\u00bb \u0432\u043c\u0435\u0441\u0442\u043e \u00ab\u0447\u0442\u043e\u0431\u044b\u00bb. \u0423\u0431\u0438\u0440\u0430\u0435\u043c \u043c\u044f\u0433\u043a\u0438\u0439 \u043f\u0435\u0440\u0435\u043d\u043e\u0441 \u0432\u043c\u0435\u0441\u0442\u0435 \u0441 \u043b\u044e\u0431\u044b\u043c
+    # \u043f\u0440\u043e\u0431\u0435\u043b\u043e\u043c \u0438\u043b\u0438 \u043f\u0435\u0440\u0435\u0432\u043e\u0434\u043e\u043c \u0441\u0442\u0440\u043e\u043a\u0438 \u0441\u0440\u0430\u0437\u0443 \u043f\u043e\u0441\u043b\u0435 \u043d\u0435\u0433\u043e \u2014 \u0442\u0430\u043c, \u0433\u0434\u0435 \u043e\u043d \u0441\u0442\u043e\u0438\u0442,
+    # \u0441\u043b\u043e\u0432\u043e \u0434\u043e\u043b\u0436\u043d\u043e \u0441\u043a\u043b\u0435\u0438\u0442\u044c\u0441\u044f \u0446\u0435\u043b\u0438\u043a\u043e\u043c, \u0430 \u043d\u0435 \u043f\u0440\u0435\u0432\u0440\u0430\u0442\u0438\u0442\u044c\u0441\u044f \u0432 \u0434\u0432\u0430 \u0440\u0430\u0437\u043d\u044b\u0445.
+    # \u041d\u0435 \u0442\u043e\u0442 \u0441\u043b\u0443\u0447\u0430\u0439, \u0447\u0442\u043e \u043d\u0438\u0436\u0435 \u0441 \u043d\u0430\u0441\u0442\u043e\u044f\u0449\u0438\u043c \u0434\u0435\u0444\u0438\u0441\u043e\u043c: \u0443 \u043c\u044f\u0433\u043a\u043e\u0433\u043e \u043f\u0435\u0440\u0435\u043d\u043e\u0441\u0430 \u043d\u0435\u0442
+    # \u0440\u0430\u0437\u0432\u0438\u043b\u043a\u0438 \u00ab\u043f\u043e\u0441\u0442\u043e\u044f\u043d\u043d\u044b\u0439 \u0438\u043b\u0438 \u043f\u043e \u0441\u043b\u043e\u0433\u0430\u043c\u00bb \u2014 \u043f\u043e \u043e\u043f\u0440\u0435\u0434\u0435\u043b\u0435\u043d\u0438\u044e \u0441\u0438\u043c\u0432\u043e\u043b\u0430 \u043e\u043d
+    # \u043d\u0435\u0432\u0438\u0434\u0438\u043c, \u0442\u043e \u0435\u0441\u0442\u044c \u043d\u0435 \u043d\u0435\u0441\u0451\u0442 \u0441\u043c\u044b\u0441\u043b\u0430 \u0441\u0430\u043c \u043f\u043e \u0441\u0435\u0431\u0435.
+    text = re.sub(r"\u00ad[ \t\n]*", "", text)
 
     def _join_hyphen(m: re.Match) -> str:
         left, right = m.group(1), m.group(2)
@@ -97,6 +111,14 @@ def fix_homoglyphs(text: str) -> tuple[str, int]:
         def repl(match):
             nonlocal fixed
             w = match.group(0)
+            if len(w) < 2:
+                # Однобуквенный токен — это не слово, чинить нечего: реальных
+                # слов в один символ не бывает, зато именно так выглядят имена
+                # HTML-тегов от разметчика («u» в <u>…</u>, «a» в <a href=…>).
+                # Без этой границы «u» превращалась в кириллическую «и», тег
+                # ломался в «<и>…</и>», и наш же strip_markup его не узнавал —
+                # обрывок разметки утекал в TXT, тот самый баг, что чинили раньше.
+                return w
             if not _LAT.search(w):
                 return w
             candidate = w.translate(_LAT2CYR)
@@ -501,6 +523,33 @@ def detect_table(boxes: list[dict] | None, line_tol: int = 12, min_gap_abs: int 
     return {"table_like": aligned_lines >= 3, "aligned_lines": aligned_lines}
 
 
+# «Текстовый PDF» не значит «набран вручную». Издательские сайты и особенно
+# книгообменники нередко публикуют PDF, у которых текстовый слой сам получен
+# сторонним распознаванием (кто-то отсканировал бумажную книгу и прогнал её
+# через ABBYY FineReader или похожий инструмент, прежде чем выложить файл).
+# Наш триаж такое не отличает от честного набора — текстовый слой формально
+# есть, доля высокая, вердикт TEXT. Но унаследованный слой может нести
+# остаточные ошибки исходного распознавания: пропущенное слово, слипшиеся
+# без пробела слова — то, что не поймать эвристикой, не как гомоглифы или
+# мягкий перенос (это чиним) или таблицы (это только помечаем). Единственное,
+# что можно сделать честно, не гадая, — назвать факт по метаданным файла и
+# предупредить человека, что стоит присмотреться внимательнее.
+_THIRD_PARTY_OCR_MARKERS = (
+    "abbyy", "finereader", "readiris", "omnipage", "tesseract",
+    "adobe acrobat", "nitro ocr", "soda pdf",
+)
+
+
+def detect_third_party_ocr(doc) -> str | None:
+    """Возвращает название инструмента, если метаданные PDF на него указывают."""
+    meta = doc.metadata or {}
+    for field in ("producer", "creator"):
+        value = (meta.get(field) or "").strip()
+        low = value.lower()
+        for marker in _THIRD_PARTY_OCR_MARKERS:
+            if marker in low:
+                return value
+    return None
 
 
 def triage(path: Path, original_name: str | None = None) -> dict:
@@ -524,6 +573,7 @@ def triage(path: Path, original_name: str | None = None) -> dict:
         rec["title_source"] = "metadata" if meta_title else "filename"
         rec["author"] = (meta.get("author") or "").strip() or None
         rec["has_toc"] = len(doc.get_toc()) > 0
+        rec["text_layer_producer"] = detect_third_party_ocr(doc)
 
         # 1. Определяем, что за страницы в книге
         roles = classify_pages(doc)
@@ -674,6 +724,13 @@ def classify_review_tier(record: dict) -> tuple[str, list[str]]:
     if formula_pages:
         minor_reasons.append(f"формулы на {len(formula_pages)} стр.")
 
+    producer = (record.get("pipeline") or {}).get("text_layer_producer")
+    if producer:
+        minor_reasons.append(
+            f"текстовый слой получен сторонним OCR ({producer}) — может нести "
+            "остаточные ошибки исходного распознавания (пропущенное слово, "
+            "слипшиеся слова), их не поймать эвристикой")
+
     if urgent_reasons:
         return "срочно", urgent_reasons + minor_reasons
     if minor_reasons:
@@ -811,7 +868,7 @@ def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
         # версии до 1.28 ничего сами не распознают, параметра у них нет
         chunks = pymupdf4llm.to_markdown(str(path), page_chunks=True)
 
-    pages, md_parts, fallbacks = [], [], 0
+    pages, md_parts, fallbacks, homoglyph_fixes = [], [], 0, 0
     for i, ch in enumerate(chunks, start=1):
         clean = soft_clean(ch.get("text") or "")
         raw = raw_pages[i - 1] if i <= len(raw_pages) else ""
@@ -819,6 +876,16 @@ def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
         if len(clean) < 0.5 * len(raw) and len(raw) >= 40:
             clean, origin = raw, "raw_fallback"
             fallbacks += 1
+
+        # Текстовый слой не обязательно набран вручную — PDF мог получить его
+        # от стороннего OCR ещё до нас (выдаёт метаданные: producer вроде
+        # «ABBYY FineReader»). Там те же гомоглифы кириллица/латиница, что и
+        # в нашем собственном распознавании («Нир://» вместо «http://» в
+        # ссылках) — раньше эта защита срабатывала только после M2/M3, здесь
+        # тот же случай, та же уже проверенная функция.
+        clean, hg = fix_homoglyphs(clean)
+        homoglyph_fixes += hg
+
         boxes = word_boxes[i - 1] if i <= len(word_boxes) else []
         table = detect_table(boxes, line_tol=3, min_gap_abs=6)
         pages.append({
@@ -852,7 +919,8 @@ def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
             "isbn": find_isbn(txt),
             "language": "ru",
         },
-        "pipeline": {"stage": "extract_text", "method": "text_layer", "ocr": False, "processed_at": now},
+        "pipeline": {"stage": "extract_text", "method": "text_layer", "ocr": False, "processed_at": now,
+                     "text_layer_producer": tri.get("text_layer_producer")},
         "structure": {"toc": [{"level": l, "title": t, "page": p} for l, t, p in toc], "has_toc": bool(toc)},
         "stats": {
             "pages": page_count,
@@ -860,6 +928,7 @@ def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
             "words": len(txt.split()),
             "empty_pages": sum(1 for p in pages if p["chars"] == 0),
             "raw_fallback_pages": fallbacks,
+            "homoglyph_fixes": homoglyph_fixes,
             "table_pages": [p["page"] for p in pages if p["hazards"]["table_like"]],
             "formula_pages": [p["page"] for p in pages if p["hazards"]["formula_like"]],
         },
