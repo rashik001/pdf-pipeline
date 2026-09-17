@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -679,6 +680,87 @@ def triage(path: Path, original_name: str | None = None) -> dict:
 REVIEW_CONF_THRESHOLD = 92.0   # ниже — уже не идеальный скан, «стоит посмотреть»
 URGENT_CONF_THRESHOLD = 80.0   # ниже — явно плохой проход, «срочно»
 
+# --- словарная проверка текста -------------------------------------------
+#
+# Идея из разбора реального корпуса (17 книг): доля слов, которых нет в
+# словаре, по всей книге — грубый инструмент. У обычной книги с профессио-
+# нальной лексикой (фамилии, аббревиатуры, термины) она честно проседает до
+# 88-92% и это нормально, а редкая слипшаяся ошибка вроде «тогрехожил» тонет
+# в тысячах слов и почти не двигает общий процент — не поймать порогом.
+# Пробовал ловить это по отклонению процента на странице от медианы по
+# книге — на реальных данных давало ложные срабатывания на титульных и
+# справочных страницах чаще, чем реальные находки, проверено и отброшено.
+#
+# Поэтому используется в двух ролях:
+#   1) сам список незнакомых слов идёт в review.md как короткая подсказка,
+#      где посмотреть глазами — не статус, а адрес (нашёл «тогрехожил» на
+#      конкретной странице за секунды, а не за чтение всей книги);
+#   2) общий процент по книге — только как страховка от явно провального
+#      распознавания целиком, порог откалиброван по факту: худшая из
+#      реально проверенных нормальных книг — 88.6%.
+DICT_MIN_WORDS = 50          # меньше слов по всей книге — считать нечего
+DICT_MIN_PAGE_WORDS = 15     # меньше слов на странице — не группировать отдельно
+DICT_WATCH_RATE = 85.0       # ниже — «стоит посмотреть» (ниже худшей нормальной книги)
+DICT_URGENT_RATE = 70.0      # ниже — «срочно», запас на случай реально плохого прохода
+DICT_WORD_RE = re.compile(r"[а-яё]+(?:-[а-яё]+)*", re.IGNORECASE)
+DICT_SHOW_LIMIT = 60         # сколько редких слов показывать в review.md
+
+_MORPH = None
+
+
+def _get_morph():
+    global _MORPH
+    if _MORPH is None:
+        import pymorphy3
+        _MORPH = pymorphy3.MorphAnalyzer()
+    return _MORPH
+
+
+def dictionary_check(pages: list[dict]) -> dict | None:
+    """
+    Проверяет каждое кириллическое слово книги по словарю русского языка
+    (pymorphy3 + открытый словарь OpenCorpora). Латиница, цифры и смешанные
+    токены не считаются — это не ошибки, а сноски/индексы/формулы, словарь
+    им не судья. Возвращает None, если слов слишком мало для статистики.
+    """
+    morph = _get_morph()
+    total_checked = total_known = 0
+    unknown_by_word: dict[str, dict] = {}
+    for p in pages:
+        text = p.get("text") or ""
+        page_no = p.get("page")
+        words = [w.lower() for w in DICT_WORD_RE.findall(text) if len(w) >= 3]
+        if not words:
+            continue
+        for w in words:
+            total_checked += 1
+            if morph.word_is_known(w):
+                total_known += 1
+            else:
+                entry = unknown_by_word.setdefault(w, {"word": w, "count": 0, "pages": []})
+                entry["count"] += 1
+                if page_no is not None and page_no not in entry["pages"]:
+                    entry["pages"].append(page_no)
+
+    if total_checked < DICT_MIN_WORDS:
+        return None
+
+    rate = round(100 * total_known / total_checked, 1)
+    # редкие впереди — слово, повторённое много раз одинаково, почти
+    # наверняка термин или сокращение, а не случайный сбой распознавания;
+    # порядок внутри одной частоты — по первой странице, а не по алфавиту
+    # (иначе список из 50+ редких слов обрежется на первых буквах алфавита
+    # и не дойдёт до слова ближе к концу книги)
+    flagged = sorted(unknown_by_word.values(), key=lambda e: (e["count"], e["pages"][0] if e["pages"] else 0))
+    return {
+        "checked": total_checked,
+        "known": total_known,
+        "rate": rate,
+        "unique_unknown": len(unknown_by_word),
+        "flagged_words": flagged[:DICT_SHOW_LIMIT],
+        "flagged_total": len(flagged),
+    }
+
 
 def classify_review_tier(record: dict) -> tuple[str, list[str]]:
     """
@@ -687,11 +769,22 @@ def classify_review_tier(record: dict) -> tuple[str, list[str]]:
     срочно          — средняя уверенность распознавания ниже 80%, ИЛИ есть
                        страницы с уверенностью ниже общего порога (weak_pages
                        уже посчитан в ocr.py), ИЛИ разметчик подставил сырой
-                       текст вместо структуры (сам засомневался в себе).
+                       текст вместо структуры (сам засомневался в себе), ИЛИ
+                       словарная проверка провалилась катастрофически по
+                       всей книге.
     стоит_посмотреть — что угодно из «срочно» не сработало, но нашлись
-                       отдельные слабые слова, таблица, формула или средняя
-                       уверенность 80–92% — не тревога, а список на будущее.
+                       отдельные слабые слова, средняя уверенность 80–92%,
+                       текст получен сторонним OCR, или доля словарных слов
+                       по книге заметно ниже нормы — не тревога, а список
+                       на будущее.
     чисто            — ничего из вышеперечисленного.
+
+    Таблицы и формулы сюда больше не попадают: это заметка о структуре
+    страницы («мы её не разбираем»), а не признак ошибки в тексте — раньше
+    любая таблица красила всю книгу жёлтым, хотя с самим текстом всё в
+    порядке (проверено на реальном корпусе: 7 из 12 жёлтых книг были жёлтыми
+    только из-за этого). Они по-прежнему перечислены в review.md, просто не
+    поднимают уровень.
 
     Возвращает (tier, reasons) — reasons те же короткие строки, что раньше
     шли в review.md, используются и для сортировки очереди на проверку.
@@ -699,12 +792,11 @@ def classify_review_tier(record: dict) -> tuple[str, list[str]]:
     pages = record.get("pages") or []
     stats = record.get("stats") or {}
 
-    table_pages = [p["page"] for p in pages if (p.get("hazards") or {}).get("table_like")]
-    formula_pages = [p["page"] for p in pages if (p.get("hazards") or {}).get("formula_like")]
     fallback_pages = [p["page"] for p in pages if p.get("origin") == "raw_fallback"]
     weak_words = stats.get("weak_words") or []
     weak_pages = stats.get("weak_pages") or []
     mean_conf = stats.get("mean_conf")
+    dict_check = stats.get("dict_check")
 
     urgent_reasons, minor_reasons = [], []
 
@@ -714,15 +806,19 @@ def classify_review_tier(record: dict) -> tuple[str, list[str]]:
         urgent_reasons.append(f"страниц с низкой уверенностью: {len(weak_pages)}")
     if fallback_pages:
         urgent_reasons.append(f"сырое извлечение вместо разметки на {len(fallback_pages)} стр.")
+    if dict_check and dict_check["rate"] < DICT_URGENT_RATE:
+        urgent_reasons.append(
+            f"словарь узнал только {dict_check['rate']}% слов по всей книге — "
+            f"ниже {DICT_URGENT_RATE:.0f}%, похоже на массовый сбой распознавания")
 
     if mean_conf is not None and URGENT_CONF_THRESHOLD <= mean_conf < REVIEW_CONF_THRESHOLD:
         minor_reasons.append(f"средняя уверенность распознавания {mean_conf}% — ниже {REVIEW_CONF_THRESHOLD:.0f}%")
     if weak_words:
         minor_reasons.append(f"слов с низкой уверенностью: {len(weak_words)}")
-    if table_pages:
-        minor_reasons.append(f"таблицы на {len(table_pages)} стр.")
-    if formula_pages:
-        minor_reasons.append(f"формулы на {len(formula_pages)} стр.")
+    if dict_check and DICT_URGENT_RATE <= dict_check["rate"] < DICT_WATCH_RATE:
+        minor_reasons.append(
+            f"словарь узнал {dict_check['rate']}% слов по книге — ниже нормы, "
+            "список подозрительных слов — в разделе ниже")
 
     producer = (record.get("pipeline") or {}).get("text_layer_producer")
     if producer:
@@ -811,6 +907,28 @@ def build_review_report(record: dict) -> dict:
                     s += " — 🔸 два независимых движка сошлись на одном варианте, стоит взглянуть в первую очередь"
                 parts.append(s)
             lines.append(f"- стр. {pg}: {', '.join(parts)}")
+        lines.append("")
+
+    dict_check = stats.get("dict_check")
+    if dict_check and dict_check.get("flagged_words"):
+        lines += ["## Слов нет в словаре русского языка", "",
+                   f"Словарь узнал {dict_check['rate']}% слов по книге ({dict_check['known']} из "
+                   f"{dict_check['checked']}). Это не список ошибок — большинство таких слов "
+                   "окажутся именами, сокращениями или профессиональными терминами, которых "
+                   "просто нет в словаре. Но здесь же прячутся слипшиеся или обрубленные слова "
+                   "(«тогрехожил» вместо «то греха хожил» — реальный случай), их так проще "
+                   "найти взглядом, чем перечитывая всю книгу. Сначала самые редкие — то, что "
+                   "повторяется много раз одинаково, обычно термин, а не сбой.",
+                   ""]
+        for w in dict_check["flagged_words"]:
+            pages_s = ", ".join(f"стр. {p}" for p in w["pages"][:6])
+            if len(w["pages"]) > 6:
+                pages_s += f" и ещё {len(w['pages']) - 6}"
+            times = "" if w["count"] == 1 else f" — {w['count']} раз(а)"
+            lines.append(f"- «{w['word']}»{times}: {pages_s}")
+        if dict_check["flagged_total"] > len(dict_check["flagged_words"]):
+            lines.append(f"- ...и ещё {dict_check['flagged_total'] - len(dict_check['flagged_words'])} "
+                          "слов, не показаны, чтобы не растягивать список")
         lines.append("")
 
     fixes = stats.get("roman_numeral_fixes") or []
@@ -931,6 +1049,7 @@ def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
             "homoglyph_fixes": homoglyph_fixes,
             "table_pages": [p["page"] for p in pages if p["hazards"]["table_like"]],
             "formula_pages": [p["page"] for p in pages if p["hazards"]["formula_like"]],
+            "dict_check": dictionary_check(pages),
         },
         "pages": pages,
         "entities": [],
