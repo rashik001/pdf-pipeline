@@ -449,6 +449,16 @@ def _homoglyph_fix_boxes(boxes: list[dict]) -> list[dict]:
     return [dict(b, text=t) for b, t in zip(words, fixed)]
 
 
+_word_font = None   # объект шрифта для расчёта ширины — грузится один раз, лениво
+
+
+def _get_word_font() -> "pymupdf.Font":
+    global _word_font
+    if _word_font is None:
+        _word_font = pymupdf.Font(fontfile=str(SEARCHABLE_FONT))
+    return _word_font
+
+
 def _place_word_layer(page, boxes: list[dict], px_scale: float) -> None:
     """
     Кладёт каждое распознанное слово невидимо на его собственное место —
@@ -458,17 +468,36 @@ def _place_word_layer(page, boxes: list[dict], px_scale: float) -> None:
     а не по настоящим словам и колонкам — со стороны выглядит как «лесенка»,
     не совпадающая с тем, что видно на картинке. Слово на своём месте —
     выделение и озвучивание идут так же, как в честном текстовом PDF.
+
+    Кегль подбирается по ширине, которую для этого слова нашёл Tesseract,
+    а не по высоте буквы. DejaVu Sans у́же многих шрифтов, которыми набраны
+    настоящие книги: при подборе по высоте буквы получались нужного роста,
+    но короче видимого слова — рамка выделения не дотягивалась до конца
+    слова на картинке. Ширина строки в PDF растёт с кеглем линейно, поэтому
+    нужный кегль считается напрямую: ширина слова при кегле 1 известна из
+    метрик шрифта, дальше это просто пропорция.
     """
     scale = 72.0 / OCR_DPI / px_scale
+    font = _get_word_font()
     for b in boxes:
         text = b["text"].strip()
         if not text:
             continue
         x = b["left"] * scale
+        w = b["width"] * scale
         h = b["height"] * scale
         baseline_y = (b["top"] + b["height"] * 0.83) * scale
+
+        unit_w = font.text_length(text, fontsize=1.0)
+        fs_by_height = max(h * 0.9, 1.0)
+        fs = (w / unit_w) if unit_w > 0.01 else fs_by_height
+        # подстраховка: короткие токены (пунктуация, цифра) иногда дают
+        # неправдоподобно узкую unit_w и раздувают кегль — не даём ширине
+        # увести размер больше чем в три раза от оценки по высоте
+        fs = max(1.0, min(fs, fs_by_height * 3))
+
         try:
-            page.insert_text((x, baseline_y), text, fontsize=max(h * 0.9, 1.0),
+            page.insert_text((x, baseline_y), text, fontsize=fs,
                               render_mode=3, fontfile=str(SEARCHABLE_FONT), fontname="F0")
         except Exception:
             continue  # одно слово не должно портить всю страницу
