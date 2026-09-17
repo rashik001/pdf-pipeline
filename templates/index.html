@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Конвейер машиночитаемых изданий</title>
-<link rel="stylesheet" href="/static/app.css?v=4">
+<link rel="stylesheet" href="/static/app.css?v=5">
 </head>
 <body>
 
@@ -33,17 +33,17 @@
   <div class="err hidden" id="err"></div>
   <div id="result"></div>
 
-  <div class="section">
-    <h2>Обработанные файлы</h2>
-    <div id="history"><div class="empty">Пока пусто.</div></div>
-  </div>
-
-  <footer>
-    Файлы складываются в <code>data/out/&lt;doc_id&gt;/</code> рядом с программой.
-    Идентификатор — хеш файла, поэтому повторная загрузка того же PDF не создаёт дубликат.
-  </footer>
-
 </main>
+
+<section class="wrap-wide">
+  <h2>Обработанные файлы</h2>
+  <div id="history"><div class="empty">Пока пусто.</div></div>
+</section>
+
+<footer class="wrap">
+  Файлы складываются в <code>data/out/&lt;doc_id&gt;/</code> рядом с программой.
+  Идентификатор — хеш файла, поэтому повторная загрузка того же PDF не создаёт дубликат.
+</footer>
 
 <script>
 const drop = document.getElementById('drop');
@@ -299,25 +299,43 @@ async function checkOcrReady() {
   } catch (e) {}
 }
 
+const STATUS_LABEL = {
+  'чисто': 'Отлично',
+  'стоит_посмотреть': 'Хорошо',
+  'срочно': 'Плохо',
+};
+const STATUS_CLASS = {
+  'чисто': 'status-good',
+  'стоит_посмотреть': 'status-mid',
+  'срочно': 'status-bad',
+};
+
 async function loadHistory() {
   const box = document.getElementById('history');
   try {
     const r = await fetch('/api/history');
     const d = await r.json();
     if (!d.items.length) { box.innerHTML = '<div class="empty">Пока пусто.</div>'; return; }
-    box.innerHTML = `<table>
-      <tr><th>Файл</th><th>Тип</th><th>Стр.</th><th>Файлы</th></tr>
-      ${d.items.map(i => `<tr>
-        <td>${esc(i.filename)}</td>
-        <td><span class="tag ${i.tone}">${esc(i.label)}</span>${
-          i.review_tier === 'срочно' ? ' <span class="tag hard" title="Проверить в первую очередь">🔴 срочно</span>'
-          : i.review_tier === 'стоит_посмотреть' ? ' <span class="tag warn" title="Не горит, но стоит посмотреть при случае">🟡</span>'
-          : ''}</td>
+    box.innerHTML = `<table class="history-table">
+      <tr><th>Название</th><th>Тип</th><th>Стр.</th><th>Добавлено</th><th>Статус</th><th>Файлы</th></tr>
+      ${d.items.map(i => {
+        const title = i.title && i.title !== i.filename ? i.title : i.filename;
+        const showFilename = title !== i.filename;
+        const tier = i.review_tier || 'чисто';
+        return `<tr>
+        <td class="col-title">
+          <div class="title-main">${esc(title)}</div>
+          ${showFilename ? `<div class="title-sub">${esc(i.filename)}</div>` : ''}
+        </td>
+        <td><span class="tag ${i.tone}">${esc(i.label)}</span></td>
         <td>${i.pages || '—'}</td>
+        <td class="col-date">${esc(i.added_at || '—')}</td>
+        <td><span class="status-pill ${STATUS_CLASS[tier] || 'status-good'}">${STATUS_LABEL[tier] || 'Отлично'}</span></td>
         <td>${i.extracted
           ? `<a class="btn" href="/download/${i.doc_id}/txt">TXT</a>${i.pdf ? ` <a class="btn" href="/download/${i.doc_id}/pdf">PDF</a>` : ''}${i.needs_review ? ` <a class="btn" href="/download/${i.doc_id}/review">review.md</a>` : ''}${i.ocr ? ' <span class="mini">распознано</span>' : ''}`
           : '<span class="mini">ждёт распознавания</span>'}</td>
-      </tr>`).join('')}
+      </tr>`;
+      }).join('')}
     </table>`;
   } catch (e) {
     box.innerHTML = '<div class="empty">Не удалось загрузить список.</div>';

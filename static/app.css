@@ -31,6 +31,7 @@ header {
 }
 
 .wrap { max-width: 900px; margin: 0 auto; padding: 0 24px; }
+.wrap-wide { max-width: 1600px; margin: 38px auto 0; padding: 0 24px; }
 
 header .kicker {
   font-size: 11px; letter-spacing: 0.18em; text-transform: uppercase;
@@ -148,6 +149,18 @@ tr:last-child td { border-bottom: none; }
 .tag.ok { background: var(--green-soft); color: var(--green-dark); }
 .tag.warn { background: var(--ochre-soft); color: var(--ochre-dark); }
 .tag.hard { background: #F6E3DF; color: #7A2C21; }
+
+.status-pill {
+  display: inline-block; font-size: 13px; font-weight: 700; padding: 4px 13px; border-radius: 20px;
+}
+.status-good { background: var(--green-soft); color: var(--green-dark); }
+.status-mid { background: var(--ochre-soft); color: var(--ochre-dark); }
+.status-bad { background: #F6E3DF; color: #7A2C21; }
+
+.history-table .col-title { min-width: 220px; }
+.history-table .title-main { font-weight: 600; }
+.history-table .title-sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.history-table .col-date { white-space: nowrap; color: var(--muted); }
 
 .section { margin-top: 38px; }
 .empty { color: var(--muted); font-size: 14px; padding: 8px 0; }

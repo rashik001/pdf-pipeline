@@ -9,6 +9,7 @@ import json
 import shutil
 import threading
 import traceback
+from datetime import datetime
 from pathlib import Path
 
 import uvicorn
@@ -203,6 +204,7 @@ def history():
         items.append({
             "doc_id": d.name,
             "filename": tri.get("filename"),
+            "title": flags["title"] or tri.get("title"),
             "pages": tri.get("pages"),
             "verdict": tri.get("verdict"),
             "label": info["label"],
@@ -212,13 +214,14 @@ def history():
             "pdf": (d / "book_searchable.pdf").is_file(),
             "needs_review": flags["needs_review"],
             "review_tier": flags["review_tier"],
+            "added_at": datetime.fromtimestamp(f.stat().st_mtime).strftime("%d.%m.%Y %H:%M"),
         })
     return {"items": items}
 
 
 def _doc_flags(d: Path) -> dict:
-    """ocr / review из document.json — читается один раз и кешируется по метке файла."""
-    empty = {"ocr": False, "needs_review": False, "review_tier": "чисто"}
+    """ocr / review / название из document.json — читается один раз и кешируется по метке файла."""
+    empty = {"ocr": False, "needs_review": False, "review_tier": "чисто", "title": None}
     f = d / "document.json"
     try:
         st = f.stat()
@@ -234,6 +237,7 @@ def _doc_flags(d: Path) -> dict:
             "ocr": bool((doc.get("pipeline") or {}).get("ocr")),
             "needs_review": bool(review.get("needs_review")),
             "review_tier": review.get("tier") or "чисто",
+            "title": (doc.get("bibliographic") or {}).get("title"),
         }
     except Exception:
         flags = empty
