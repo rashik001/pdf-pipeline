@@ -413,7 +413,13 @@ PAGE_IMAGE_JPEG_QUALITY = 82
 
 
 def _insert_invisible_text(page, text: str) -> bool:
-    """Кладёт текст невидимым слоем на страницу целиком, не обрезая по месту."""
+    """
+    Запасной способ: кладёт текст невидимым слоем одним блоком на всю страницу.
+    Используется только там, где нет координат слов (страницы после выравнивания
+    перекоса — см. _place_word_layer). Хуже основного способа тем, что выделение
+    мышью в PDF-читалке идёт по границам этого блока, а не по настоящим словам,
+    но текст присутствует и читается программами экранного доступа полностью.
+    """
     if not text.strip():
         return True
     for fs in TEXT_LAYER_SIZES:
@@ -424,7 +430,52 @@ def _insert_invisible_text(page, text: str) -> bool:
     return False  # даже на минимальном кегле не влезло — не встречалось на реальных книгах
 
 
-def build_searchable_pdf(path: Path, out_path: Path, pages_text: dict[int, str]) -> list[int]:
+def _homoglyph_fix_boxes(boxes: list[dict]) -> list[dict]:
+    """
+    Копия слов с гомоглиф-правками в тексте каждого — параллельно тому же
+    core.fix_homoglyphs, что чинит book.txt, но применённая к списку слов, а
+    не к склеенному тексту, чтобы не потерять соответствие слово-координата.
+    Гомоглиф-правка всегда меняет буквы внутри токена, не режет и не клеит
+    токены (проверено на реальных страницах — число слов до и после совпадает),
+    поэтому склейка через пробел и разбор обратно безопасны.
+    """
+    words = [b for b in boxes if b["text"].strip()]
+    if not words:
+        return []
+    joined, _ = core.fix_homoglyphs(" ".join(b["text"] for b in words))
+    fixed = joined.split(" ")
+    if len(fixed) != len(words):
+        return words  # не должно случаться — подстраховка, оставляем как было
+    return [dict(b, text=t) for b, t in zip(words, fixed)]
+
+
+def _place_word_layer(page, boxes: list[dict], px_scale: float) -> None:
+    """
+    Кладёт каждое распознанное слово невидимо на его собственное место —
+    так делает любой нормальный «сэндвич-PDF» (OCRmyPDF, ABBYY, встроенный
+    Live Text в macOS). Не один блок текста на всю ширину страницы: при
+    блоке выделение мышью в PDF-читалке идёт по его произвольным границам,
+    а не по настоящим словам и колонкам — со стороны выглядит как «лесенка»,
+    не совпадающая с тем, что видно на картинке. Слово на своём месте —
+    выделение и озвучивание идут так же, как в честном текстовом PDF.
+    """
+    scale = 72.0 / OCR_DPI / px_scale
+    for b in boxes:
+        text = b["text"].strip()
+        if not text:
+            continue
+        x = b["left"] * scale
+        h = b["height"] * scale
+        baseline_y = (b["top"] + b["height"] * 0.83) * scale
+        try:
+            page.insert_text((x, baseline_y), text, fontsize=max(h * 0.9, 1.0),
+                              render_mode=3, fontfile=str(SEARCHABLE_FONT), fontname="F0")
+        except Exception:
+            continue  # одно слово не должно портить всю страницу
+
+
+def build_searchable_pdf(path: Path, out_path: Path, pages_text: dict[int, str],
+                         pages_layout: dict[int, tuple[list[dict], float]] | None = None) -> list[int]:
     """
     Копия исходного PDF с невидимым текстовым слоем поверх распознанных страниц.
 
@@ -437,10 +488,22 @@ def build_searchable_pdf(path: Path, out_path: Path, pages_text: dict[int, str])
     класть на них нечего, а «нечего класть» не значит подделать: там
     действительно нет текста.
 
-    Возвращает номера страниц, где весь текст не поместился ни одним кеглем —
-    в норме список пустой, это на случай будущей необычно плотной страницы,
-    чтобы не сделать вид, что текст лёг весь, когда часть обрезалась.
+    Где известны координаты слов (pages_layout) — слово кладётся на своё
+    место, слово к слову, как в настоящем сэндвич-PDF: выделение мышью и
+    чтение вслух идут по реальным словам и колонкам. Так не получается для
+    страниц, прошедших выравнивание перекоса (deskew_sauvola) — после
+    поворота координаты слов больше не совпадают напрямую с неповёрнутой
+    картинкой страницы; для них используется запасной способ — весь текст
+    одним блоком (см. _insert_invisible_text). Текст присутствует полностью
+    в обоих случаях, разница только в качестве выделения мышью.
+
+    Возвращает номера страниц, где при запасном способе текст не поместился
+    ни одним кеглем — в норме список пустой, это на случай будущей необычно
+    плотной страницы, чтобы не сделать вид, что текст лёг весь, когда часть
+    обрезалась. У основного способа (слово к слову) такого отказа не бывает —
+    каждое слово кладётся независимо от остальных.
     """
+    pages_layout = pages_layout or {}
     src = pymupdf.open(path)
     out = pymupdf.open()
     incomplete = []
@@ -454,7 +517,10 @@ def build_searchable_pdf(path: Path, out_path: Path, pages_text: dict[int, str])
                           int(PAGE_IMAGE_MAX_PIXELS / (max(sp.rect.width, sp.rect.height) / 72.0)))
                 pix = sp.get_pixmap(dpi=max(dpi, 72))
                 new_page.insert_image(new_page.rect, stream=pix.tobytes("jpeg", jpg_quality=PAGE_IMAGE_JPEG_QUALITY))
-                if not _insert_invisible_text(new_page, text):
+                layout = pages_layout.get(i)
+                if layout and layout[0]:
+                    _place_word_layer(new_page, layout[0], layout[1])
+                elif not _insert_invisible_text(new_page, text):
                     incomplete.append(i + 1)
             else:
                 new_page.show_pdf_page(new_page.rect, src, i)
@@ -500,6 +566,7 @@ def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
                 preset = calibration["chosen"]
 
             pages, retried, fixes_total, roman_fixes, weak_words_all = [], 0, 0, [], []
+            pages_layout: dict[int, tuple[list[dict], float]] = {}   # для текстового слоя PDF
             done = 0
             first_boxes = None      # слова первой содержательной страницы — для названия
             first_text = ""
@@ -530,14 +597,29 @@ def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
                     page_text, fixes = core.fix_homoglyphs(best["text"])
                     fixes_total += fixes
 
+                    # координаты слов для текстового слоя PDF — с теми же гомоглиф-
+                    # правками, что и page_text, но применёнными к списку слов, а не
+                    # к склеенному тексту, иначе связь слово-координата потеряется
+                    layout_boxes = _homoglyph_fix_boxes(best["boxes"]) if best["boxes"] else []
+
                     # точечная проверка римских цифр — только если знаем масштаб пикселей
                     # относительно исходной страницы; после выравнивания перекоса
-                    # координаты больше не совпадают напрямую, такие страницы пропускаем
+                    # координаты больше не совпадают напрямую, такие страницы пропускаем.
+                    # Один и тот же перечит патчит сразу оба места — и текст страницы,
+                    # и соответствующее слово в layout_boxes — второй раз пересчитывать
+                    # не нужно.
                     px_scale = {"upscale_sauvola": 1.5}.get(best_preset, 1.0 if best_preset != "deskew_sauvola" else None)
-                    if px_scale:
-                        page_text, rf = fix_roman_numerals(doc, doc[page_no], page_text, best["boxes"], px_scale)
-                        for f in rf:
-                            roman_fixes.append({"page": page_no + 1, **f})
+                    if px_scale and layout_boxes:
+                        for risk in find_roman_risks(layout_boxes):
+                            fixed = recheck_roman(doc[page_no], risk["box"], px_scale)
+                            if fixed and fixed != risk["token"]:
+                                pattern = re.compile(r"\b" + re.escape(risk["token"]) + r"\b")
+                                new_text, n = pattern.subn(fixed, page_text, count=1)
+                                if n:
+                                    page_text = new_text
+                                    roman_fixes.append({"page": page_no + 1, "before": risk["token"], "after": fixed})
+                                layout_boxes[risk["index"]] = dict(layout_boxes[risk["index"]], text=fixed)
+                        pages_layout[page_no] = (layout_boxes, px_scale)
 
                     table = core.detect_table(best["boxes"])
                     formula = core.detect_formula(page_text)
@@ -641,7 +723,7 @@ def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
         # значит, что PDF-версии не будет — TXT/MD/JSON всё равно записываются.
         try:
             pages_text = {p["page"] - 1: p["text"] for p in pages if p["text"]}
-            incomplete = build_searchable_pdf(path, out_dir / "book_searchable.pdf", pages_text)
+            incomplete = build_searchable_pdf(path, out_dir / "book_searchable.pdf", pages_text, pages_layout)
             record["pipeline"]["searchable_pdf"] = True
             record["pipeline"]["searchable_pdf_incomplete_pages"] = incomplete
         except Exception as e:
