@@ -211,13 +211,14 @@ def history():
             "ocr": flags["ocr"],
             "pdf": (d / "book_searchable.pdf").is_file(),
             "needs_review": flags["needs_review"],
+            "review_tier": flags["review_tier"],
         })
     return {"items": items}
 
 
 def _doc_flags(d: Path) -> dict:
-    """ocr / needs_review из document.json — читается один раз и кешируется по метке файла."""
-    empty = {"ocr": False, "needs_review": False}
+    """ocr / review из document.json — читается один раз и кешируется по метке файла."""
+    empty = {"ocr": False, "needs_review": False, "review_tier": "чисто"}
     f = d / "document.json"
     try:
         st = f.stat()
@@ -228,9 +229,11 @@ def _doc_flags(d: Path) -> dict:
         return cached[2]
     try:
         doc = json.loads(f.read_text(encoding="utf-8"))
+        review = doc.get("review") or {}
         flags = {
             "ocr": bool((doc.get("pipeline") or {}).get("ocr")),
-            "needs_review": bool((doc.get("review") or {}).get("needs_review")),
+            "needs_review": bool(review.get("needs_review")),
+            "review_tier": review.get("tier") or "чисто",
         }
     except Exception:
         flags = empty

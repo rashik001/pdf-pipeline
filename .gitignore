@@ -7,3 +7,4 @@ data/out/*/
 !data/out/.gitkeep
 data/registry.csv
 data/registry.json
+data/review_queue.md

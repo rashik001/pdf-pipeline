@@ -148,14 +148,21 @@ function metric(k, v) {
 }
 
 function reviewBannerHtml(review, docId) {
-  if (!review || !review.needs_review) return '';
-  const items = (review.reasons || []).map(r => `<li>${esc(r)}</li>`).join('');
-  return `<div class="review-banner">
-    <div class="title">⚠ Нужна проверка человеком перед публикацией</div>
-    <div class="mini" style="color:inherit">Программа сама не уверена в этих местах — не пытается угадать, а помечает:</div>
-    <ul>${items}</ul>
-    <a class="btn" href="/download/${docId}/review">Скачать отчёт review.md</a>
-  </div>`;
+  // Громкий баннер — только «срочно», иначе при потоке книг всё выглядит
+  // одинаково тревожно и флаг быстро перестают замечать. «Стоит посмотреть» —
+  // тихая строка без крика, «чисто» — вообще ничего.
+  if (!review || !review.tier || review.tier === 'чисто') return '';
+  const reasons = review.reasons || [];
+  if (review.tier === 'срочно') {
+    return `<div class="review-banner">
+      <div class="title">🔴 Срочно — проверить перед публикацией в первую очередь</div>
+      <div class="mini" style="color:inherit">Программа сама не уверена в этих местах — не пытается угадать, а помечает:</div>
+      <ul>${reasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul>
+      <a class="btn" href="/download/${docId}/review">Скачать отчёт review.md</a>
+    </div>`;
+  }
+  return `<div class="mini" style="margin-top:8px">🟡 Стоит посмотреть при случае, не горит: ${esc(reasons.join(', '))} —
+    <a href="/download/${docId}/review">review.md</a></div>`;
 }
 
 function ocrBlockHtml(d, j) {
@@ -302,7 +309,10 @@ async function loadHistory() {
       <tr><th>Файл</th><th>Тип</th><th>Стр.</th><th>Файлы</th></tr>
       ${d.items.map(i => `<tr>
         <td>${esc(i.filename)}</td>
-        <td><span class="tag ${i.tone}">${esc(i.label)}</span>${i.needs_review ? ' <span class="tag hard" title="Нужна проверка перед публикацией">⚠ проверка</span>' : ''}</td>
+        <td><span class="tag ${i.tone}">${esc(i.label)}</span>${
+          i.review_tier === 'срочно' ? ' <span class="tag hard" title="Проверить в первую очередь">🔴 срочно</span>'
+          : i.review_tier === 'стоит_посмотреть' ? ' <span class="tag warn" title="Не горит, но стоит посмотреть при случае">🟡</span>'
+          : ''}</td>
         <td>${i.pages || '—'}</td>
         <td>${i.extracted
           ? `<a class="btn" href="/download/${i.doc_id}/txt">TXT</a>${i.pdf ? ` <a class="btn" href="/download/${i.doc_id}/pdf">PDF</a>` : ''}${i.needs_review ? ` <a class="btn" href="/download/${i.doc_id}/review">review.md</a>` : ''}${i.ocr ? ' <span class="mini">распознано</span>' : ''}`

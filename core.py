@@ -614,15 +614,79 @@ def triage(path: Path, original_name: str | None = None) -> dict:
 # новую ошибку вместо старой) — он честно перечисляет, где сама программа
 # не уверена, и оставляет решение человеку. Работает на общей схеме
 # document.json, одинаково после M1 и после M2/M3.
+#
+# Первая версия ставила один и тот же тревожный флаг «нужна проверка» и
+# книге с одним слабым словом в подписи, и книге с полусотней слабых слов
+# и уверенностью 75% — то есть почти всем книгам с хоть одним найденным
+# словом. Проверить глазами штук десять так ещё можно, тысячу — уже нет,
+# а если флаг горит почти всегда, его быстро перестают замечать вообще —
+# это хуже, чем совсем без флага. Поэтому вместо да/нет — три уровня:
+# «срочно» (заслуживает внимания раньше остальных), «стоит посмотреть»
+# (мелкие мелочи, не горит), «чисто». При большом потоке книг это и есть
+# ответ на масштаб: человек в первую очередь разбирает уровень «срочно»,
+# по «стоит посмотреть» — выборочно, россыпью, не поштучно.
 
-REVIEW_CONF_THRESHOLD = 85.0   # средняя уверенность книги ниже этого — стоит проверить
+REVIEW_CONF_THRESHOLD = 92.0   # ниже — уже не идеальный скан, «стоит посмотреть»
+URGENT_CONF_THRESHOLD = 80.0   # ниже — явно плохой проход, «срочно»
+
+
+def classify_review_tier(record: dict) -> tuple[str, list[str]]:
+    """
+    Три уровня, каждый — по простому, объяснимому правилу, без скрытых весов:
+
+    срочно          — средняя уверенность распознавания ниже 80%, ИЛИ есть
+                       страницы с уверенностью ниже общего порога (weak_pages
+                       уже посчитан в ocr.py), ИЛИ разметчик подставил сырой
+                       текст вместо структуры (сам засомневался в себе).
+    стоит_посмотреть — что угодно из «срочно» не сработало, но нашлись
+                       отдельные слабые слова, таблица, формула или средняя
+                       уверенность 80–92% — не тревога, а список на будущее.
+    чисто            — ничего из вышеперечисленного.
+
+    Возвращает (tier, reasons) — reasons те же короткие строки, что раньше
+    шли в review.md, используются и для сортировки очереди на проверку.
+    """
+    pages = record.get("pages") or []
+    stats = record.get("stats") or {}
+
+    table_pages = [p["page"] for p in pages if (p.get("hazards") or {}).get("table_like")]
+    formula_pages = [p["page"] for p in pages if (p.get("hazards") or {}).get("formula_like")]
+    fallback_pages = [p["page"] for p in pages if p.get("origin") == "raw_fallback"]
+    weak_words = stats.get("weak_words") or []
+    weak_pages = stats.get("weak_pages") or []
+    mean_conf = stats.get("mean_conf")
+
+    urgent_reasons, minor_reasons = [], []
+
+    if mean_conf is not None and mean_conf < URGENT_CONF_THRESHOLD:
+        urgent_reasons.append(f"средняя уверенность распознавания {mean_conf}% — ниже {URGENT_CONF_THRESHOLD:.0f}%")
+    if weak_pages:
+        urgent_reasons.append(f"страниц с низкой уверенностью: {len(weak_pages)}")
+    if fallback_pages:
+        urgent_reasons.append(f"сырое извлечение вместо разметки на {len(fallback_pages)} стр.")
+
+    if mean_conf is not None and URGENT_CONF_THRESHOLD <= mean_conf < REVIEW_CONF_THRESHOLD:
+        minor_reasons.append(f"средняя уверенность распознавания {mean_conf}% — ниже {REVIEW_CONF_THRESHOLD:.0f}%")
+    if weak_words:
+        minor_reasons.append(f"слов с низкой уверенностью: {len(weak_words)}")
+    if table_pages:
+        minor_reasons.append(f"таблицы на {len(table_pages)} стр.")
+    if formula_pages:
+        minor_reasons.append(f"формулы на {len(formula_pages)} стр.")
+
+    if urgent_reasons:
+        return "срочно", urgent_reasons + minor_reasons
+    if minor_reasons:
+        return "стоит_посмотреть", minor_reasons
+    return "чисто", []
 
 
 def build_review_report(record: dict) -> dict:
     """
-    Возвращает {"needs_review": bool, "reasons": [...], "markdown": "..."}.
-    reasons — короткие строки для машины (реестр, интерфейс), markdown —
-    читаемый файл review.md с постраничными деталями.
+    Возвращает {"needs_review": bool, "tier": "срочно"|"стоит_посмотреть"|"чисто",
+    "reasons": [...], "markdown": "..."}.
+    needs_review сохранён для обратной совместимости (tier != "чисто") —
+    интерфейс и реестр теперь смотрят в первую очередь на tier, не на него.
     """
     pages = record.get("pages") or []
     stats = record.get("stats") or {}
@@ -633,31 +697,20 @@ def build_review_report(record: dict) -> dict:
     fallback_pages = [p["page"] for p in pages if p.get("origin") == "raw_fallback"]
     weak_words = stats.get("weak_words") or []
     weak_pages = stats.get("weak_pages") or []
-    mean_conf = stats.get("mean_conf")
 
-    reasons = []
-    if table_pages:
-        reasons.append(f"таблицы на {len(table_pages)} стр.")
-    if formula_pages:
-        reasons.append(f"формулы на {len(formula_pages)} стр.")
-    if fallback_pages:
-        reasons.append(f"сырое извлечение вместо разметки на {len(fallback_pages)} стр.")
-    if weak_words:
-        reasons.append(f"слов с низкой уверенностью: {len(weak_words)}")
-    if weak_pages:
-        reasons.append(f"страниц с низкой уверенностью: {len(weak_pages)}")
-    if mean_conf is not None and mean_conf < REVIEW_CONF_THRESHOLD:
-        reasons.append(f"средняя уверенность распознавания {mean_conf}% — ниже {REVIEW_CONF_THRESHOLD:.0f}%")
-
-    needs_review = bool(reasons)
+    tier, reasons = classify_review_tier(record)
+    needs_review = tier != "чисто"
 
     lines = [f"# Что проверить перед публикацией — «{title}»", ""]
-    if needs_review:
-        lines.append("**Нужна проверка человеком.** Причины:")
+    if tier == "срочно":
+        lines.append("**🔴 Срочно — заслуживает внимания раньше остальных книг.** Причины:")
+        lines += [f"- {r}" for r in reasons]
+    elif tier == "стоит_посмотреть":
+        lines.append("**🟡 Стоит посмотреть при случае** — не горит, но список на будущее:")
         lines += [f"- {r}" for r in reasons]
     else:
         lines.append(
-            "Программа не нашла мест, которые сама считает сомнительными. Это не "
+            "🟢 Программа не нашла мест, которые сама считает сомнительными. Это не "
             "гарантия отсутствия ошибок — распознавание никогда не бывает стопроцентным, "
             "— но явных поводов для проверки не найдено.")
     lines.append("")
@@ -702,7 +755,7 @@ def build_review_report(record: dict) -> dict:
             lines.append(f"- стр. {f['page']}: «{f['before']}» → «{f['after']}» (римская цифра)")
         lines.append("")
 
-    return {"needs_review": needs_review, "reasons": reasons, "markdown": "\n".join(lines)}
+    return {"needs_review": needs_review, "tier": tier, "reasons": reasons, "markdown": "\n".join(lines)}
 
 
 def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
@@ -799,7 +852,7 @@ def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
     }
 
     review = build_review_report(record)
-    record["review"] = {"needs_review": review["needs_review"], "reasons": review["reasons"]}
+    record["review"] = {"needs_review": review["needs_review"], "tier": review["tier"], "reasons": review["reasons"]}
 
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "document.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
