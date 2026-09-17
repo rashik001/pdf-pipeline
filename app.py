@@ -154,6 +154,7 @@ def _run_ocr(doc_id: str, heavy: bool):
                    stats=rec["stats"], pipeline={
                        "preset_label": rec["pipeline"]["preset_label"],
                        "calibration": rec["pipeline"]["calibration"],
+                       "searchable_pdf": rec["pipeline"]["searchable_pdf"],
                    })
     except Exception as e:
         traceback.print_exc()
@@ -206,6 +207,7 @@ def history():
             "tone": info["tone"],
             "extracted": (d / "book.txt").is_file(),
             "ocr": _is_ocr(d),
+            "pdf": (d / "book_searchable.pdf").is_file(),
         })
     return {"items": items}
 
@@ -229,7 +231,8 @@ def _is_ocr(d: Path) -> bool:
 
 @app.get("/download/{doc_id}/{fmt}")
 def download(doc_id: str, fmt: str):
-    names = {"txt": "book.txt", "md": "book.md", "json": "document.json", "triage": "triage.json"}
+    names = {"txt": "book.txt", "md": "book.md", "json": "document.json", "triage": "triage.json",
+             "pdf": "book_searchable.pdf"}
     if fmt not in names:
         return JSONResponse({"error": "Неизвестный формат"}, status_code=400)
     path = OUT / doc_id / names[fmt]

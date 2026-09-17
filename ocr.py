@@ -29,6 +29,9 @@ from scipy.ndimage import uniform_filter
 
 import core
 
+BASE = Path(__file__).parent
+SEARCHABLE_FONT = BASE / "static" / "fonts" / "DejaVuSans.ttf"
+
 OCR_DPI = 300           # ниже 300 Tesseract заметно теряет качество
 LANG = "rus+eng"
 PSM = "3"               # автоматическая сегментация: ловит и заголовки, и колонки
@@ -380,6 +383,88 @@ def calibrate(doc, content_pages: list[int], pool=None, progress=None) -> dict:
     return {"pages_used": [p + 1 for p in sample], "results": table, "chosen": table[0]["preset"]}
 
 
+# --- невидимый текстовый слой поверх распознанного скана -------------------
+#
+# Доступность для незрячих — не побочный эффект, а отдельная цель проекта
+# (см. CLAUDE.md, раздел 1): скан без текстового слоя программа экранного
+# доступа просто не читает, там для неё пустая картинка. TXT этого не
+# чинит — незрячий читатель открывает не TXT, а сам PDF в своей программе.
+# Поэтому распознанный текст кладётся обратно в PDF невидимым слоем:
+# видно то же, что видел бы зрячий (картинка страницы), а программы чтения
+# и поиск по файлу получают уже исправленный текст — с гомоглифами,
+# римскими цифрами и переносами, как в book.txt, а не сырой вывод Tesseract.
+#
+# Кегль слоя подбирается: неудачная попытка (когда текст не помещается)
+# ничего на страницу не пишет — это проверено отдельно на реальном файле —
+# поэтому цикл по убыванию кегля безопасен и не задваивает текст.
+TEXT_LAYER_SIZES = (8, 6, 5, 4, 3, 2)
+
+# видимая копия страницы в итоговом PDF — не для повторного распознавания,
+# лишние мегабайты тут ни к чему. Ограничиваем не фиксированным dpi, а итоговым
+# числом пикселей: у некоторых сканов физическая страница огромная (разворот
+# большого формата) при низком исходном разрешении — фиксированные 200 dpi на
+# такой странице заставляли PyMuPDF апскейлить мутный скан до 24 Мпикс и
+# раздули файл анкеты с 2 до 112 МБ без единого пикселя дополнительной резкости.
+# Кладём как JPEG, а не как PNG: это фотография страницы, не чёрно-белая
+# бинаризация для OCR, JPEG для неё уместнее и заметно компактнее.
+PAGE_IMAGE_DPI = 200            # верхний предел для страниц обычного формата
+PAGE_IMAGE_MAX_PIXELS = 2600    # больше — не увеличивает разборчивость, только вес
+PAGE_IMAGE_JPEG_QUALITY = 82
+
+
+def _insert_invisible_text(page, text: str) -> bool:
+    """Кладёт текст невидимым слоем на страницу целиком, не обрезая по месту."""
+    if not text.strip():
+        return True
+    for fs in TEXT_LAYER_SIZES:
+        deficit = page.insert_textbox(page.rect, text, fontsize=fs, render_mode=3,
+                                       fontfile=str(SEARCHABLE_FONT), fontname="F0")
+        if deficit >= 0:
+            return True
+    return False  # даже на минимальном кегле не влезло — не встречалось на реальных книгах
+
+
+def build_searchable_pdf(path: Path, out_path: Path, pages_text: dict[int, str]) -> list[int]:
+    """
+    Копия исходного PDF с невидимым текстовым слоем поверх распознанных страниц.
+
+    Страница с текстом кладётся картинкой (родным рендером PyMuPDF, не нашей
+    бинаризацией для OCR) и уже поверх — невидимый слой. Не копией исходного
+    содержимого: у TEXT_BROKEN страница уже могла нести свой, битый текстовый
+    слой, и простое копирование положило бы его рядом с нашим — два конфликтующих
+    текста на одной странице, программа чтения путалась бы, что читать.
+    Страницы без текста (обложка, иллюстрация, пустая) переносятся как есть —
+    класть на них нечего, а «нечего класть» не значит подделать: там
+    действительно нет текста.
+
+    Возвращает номера страниц, где весь текст не поместился ни одним кеглем —
+    в норме список пустой, это на случай будущей необычно плотной страницы,
+    чтобы не сделать вид, что текст лёг весь, когда часть обрезалась.
+    """
+    src = pymupdf.open(path)
+    out = pymupdf.open()
+    incomplete = []
+    try:
+        for i in range(src.page_count):
+            sp = src[i]
+            new_page = out.new_page(width=sp.rect.width, height=sp.rect.height)
+            text = pages_text.get(i)
+            if text:
+                dpi = min(PAGE_IMAGE_DPI,
+                          int(PAGE_IMAGE_MAX_PIXELS / (max(sp.rect.width, sp.rect.height) / 72.0)))
+                pix = sp.get_pixmap(dpi=max(dpi, 72))
+                new_page.insert_image(new_page.rect, stream=pix.tobytes("jpeg", jpg_quality=PAGE_IMAGE_JPEG_QUALITY))
+                if not _insert_invisible_text(new_page, text):
+                    incomplete.append(i + 1)
+            else:
+                new_page.show_pdf_page(new_page.rect, src, i)
+        out.save(str(out_path), garbage=3, deflate=True)
+    finally:
+        src.close()
+        out.close()
+    return incomplete
+
+
 def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
                  progress=None) -> dict:
     """
@@ -524,6 +609,8 @@ def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
                 "preset_label": PRESET_LABELS[preset],
                 "calibration": calibration,
                 "processed_at": now,
+                "searchable_pdf": False,       # подтверждается ниже, после успешной записи
+                "searchable_pdf_incomplete_pages": [],
             },
             "structure": {"toc": [], "has_toc": False},
             "stats": {
@@ -547,6 +634,19 @@ def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
         }
 
         out_dir.mkdir(parents=True, exist_ok=True)
+
+        # текстовый слой обратно в PDF — доступность для незрячих (CLAUDE.md, п.1):
+        # незрячий читатель открывает сам PDF, а не TXT. Одна испорченная книга
+        # не должна ронять весь проход: если сборка PDF не удалась, это только
+        # значит, что PDF-версии не будет — TXT/MD/JSON всё равно записываются.
+        try:
+            pages_text = {p["page"] - 1: p["text"] for p in pages if p["text"]}
+            incomplete = build_searchable_pdf(path, out_dir / "book_searchable.pdf", pages_text)
+            record["pipeline"]["searchable_pdf"] = True
+            record["pipeline"]["searchable_pdf_incomplete_pages"] = incomplete
+        except Exception as e:
+            record["pipeline"]["searchable_pdf_error"] = f"{type(e).__name__}: {e}"
+
         (out_dir / "document.json").write_text(
             json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
         (out_dir / "book.txt").write_text(text, encoding="utf-8")

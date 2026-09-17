@@ -191,6 +191,10 @@ async function pollOcr(docId) {
         ${cal.results.map(x => `<tr><td>${esc(x.label)}${x.preset === cal.chosen ? ' — выбрана' : ''}</td><td>${x.score}</td><td>${x.conf}</td></tr>`).join('')}
         </table>`;
     }
+    const hasPdf = j.pipeline && j.pipeline.searchable_pdf;
+    const pdfBtn = hasPdf
+      ? `<a class="btn" href="/download/${docId}/pdf">PDF с текстовым слоем</a>`
+      : '';
     box.innerHTML = `
       <div class="next" style="margin-top:16px">Распознано ${(st.chars || 0).toLocaleString('ru-RU')} символов,
         средняя уверенность ${st.mean_conf}${st.weak_pages && st.weak_pages.length
@@ -200,7 +204,9 @@ async function pollOcr(docId) {
         <a class="btn primary" href="/download/${docId}/txt">Скачать TXT</a>
         <a class="btn" href="/download/${docId}/md">Markdown</a>
         <a class="btn" href="/download/${docId}/json">document.json</a>
-      </div>${table}`;
+        ${pdfBtn}
+      </div>${hasPdf ? `<div class="mini" style="margin-top:8px">PDF — оригинальные страницы плюс невидимый текстовый слой:
+        открывается программами экранного доступа и ищется как обычный текст.</div>` : ''}${table}`;
     loadHistory();
   }
 }
@@ -230,7 +236,7 @@ async function loadHistory() {
         <td><span class="tag ${i.tone}">${esc(i.label)}</span></td>
         <td>${i.pages || '—'}</td>
         <td>${i.extracted
-          ? `<a class="btn" href="/download/${i.doc_id}/txt">TXT</a>${i.ocr ? ' <span class="mini">распознано</span>' : ''}`
+          ? `<a class="btn" href="/download/${i.doc_id}/txt">TXT</a>${i.pdf ? ` <a class="btn" href="/download/${i.doc_id}/pdf">PDF</a>` : ''}${i.ocr ? ' <span class="mini">распознано</span>' : ''}`
           : '<span class="mini">ждёт распознавания</span>'}</td>
       </tr>`).join('')}
     </table>`;
