@@ -43,7 +43,7 @@ header h1 {
 }
 header .sub { color: #C9D8D1; font-size: 14px; }
 
-main { padding: 44px 0 60px; }
+main { padding: 72px 0 60px; }
 
 h2 {
   font-family: Georgia, serif; font-size: 19px; color: var(--green-dark);
@@ -139,10 +139,10 @@ h2 {
 
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 th {
-  text-align: left; font-size: 11.5px; letter-spacing: .07em; text-transform: uppercase;
-  color: var(--muted); font-weight: 600; padding: 8px 10px; border-bottom: 1px solid var(--line);
+  text-align: left; font-size: 13px; color: var(--muted); font-weight: 600;
+  padding: 10px 12px; border-bottom: 1px solid var(--line);
 }
-td { padding: 9px 10px; border-bottom: 1px solid #EDEBE4; vertical-align: middle; }
+td { padding: 11px 12px; border-bottom: 1px solid #EDEBE4; vertical-align: middle; }
 tr:last-child td { border-bottom: none; }
 
 .tag { display: inline-block; font-size: 12px; font-weight: 600; padding: 2px 9px; border-radius: 20px; }
@@ -161,6 +161,15 @@ tr:last-child td { border-bottom: none; }
 .history-table .title-main { font-weight: 600; }
 .history-table .title-sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
 .history-table .col-date { white-space: nowrap; color: var(--muted); }
+.history-table tbody tr:hover td { background: #FAF9F5; }
+.history-table .col-conf { white-space: nowrap; }
+.history-table .conf-value { font-weight: 600; font-variant-numeric: tabular-nums; }
+/* Подпись обязательна: у распознанных книг процент — это уверенность
+   Tesseract, у текстовых PDF такой величины не существует вовсе, там доля
+   слов, найденных в словаре. Числа разной природы, и колонка без подписи
+   выдавала бы одно за другое. */
+.history-table .conf-kind { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.history-table .conf-none { color: var(--muted); }
 
 .section { margin-top: 38px; }
 .empty { color: var(--muted); font-size: 14px; padding: 8px 0; }

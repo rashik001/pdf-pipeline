@@ -191,13 +191,21 @@ _DOC_FLAGS: dict[str, tuple[float, int, dict]] = {}
 @app.get("/api/history")
 def history():
     items = []
-    # папок может быть много, а отдаём сорок — читаю только те, что отдаю
-    for d in sorted(OUT.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-        if len(items) >= HISTORY_LIMIT:
-            break
+    # Папок может быть много, а отдаём сорок — беру только отметку времени,
+    # читаю содержимое лишь у тех, что попадут в ответ. Сортирую по тому же
+    # файлу, чью дату показываю в колонке «Добавлено»: раньше порядок считался
+    # по времени папки, а дата бралась из triage.json, и после повторного
+    # прогона список шёл не в том порядке, что показанные в нём даты.
+    dated = []
+    for d in OUT.iterdir():
         f = d / "triage.json"
-        if not f.is_file():
+        try:
+            dated.append((f.stat().st_mtime, d, f))
+        except OSError:
             continue
+    dated.sort(key=lambda x: x[0], reverse=True)
+
+    for mtime, d, f in dated[:HISTORY_LIMIT]:
         tri = json.loads(f.read_text(encoding="utf-8"))
         info = VERDICTS.get(tri.get("verdict"), VERDICTS["ERROR"])
         flags = _doc_flags(d)
@@ -214,14 +222,17 @@ def history():
             "pdf": (d / "book_searchable.pdf").is_file(),
             "needs_review": flags["needs_review"],
             "review_tier": flags["review_tier"],
-            "added_at": datetime.fromtimestamp(f.stat().st_mtime).strftime("%d.%m.%Y %H:%M"),
+            "conf": flags["conf"],
+            "conf_kind": flags["conf_kind"],
+            "added_at": datetime.fromtimestamp(mtime).strftime("%d.%m.%Y %H:%M"),
         })
     return {"items": items}
 
 
 def _doc_flags(d: Path) -> dict:
     """ocr / review / название из document.json — читается один раз и кешируется по метке файла."""
-    empty = {"ocr": False, "needs_review": False, "review_tier": "чисто", "title": None}
+    empty = {"ocr": False, "needs_review": False, "review_tier": "чисто", "title": None,
+             "conf": None, "conf_kind": None}
     f = d / "document.json"
     try:
         st = f.stat()
@@ -233,11 +244,18 @@ def _doc_flags(d: Path) -> dict:
     try:
         doc = json.loads(f.read_text(encoding="utf-8"))
         review = doc.get("review") or {}
+        stats = doc.get("stats") or {}
+        conf, conf_kind = stats.get("mean_conf"), "распознавание"
+        if conf is None:
+            dic = stats.get("dict_check") or {}
+            conf, conf_kind = dic.get("rate"), "словарь"
         flags = {
             "ocr": bool((doc.get("pipeline") or {}).get("ocr")),
             "needs_review": bool(review.get("needs_review")),
             "review_tier": review.get("tier") or "чисто",
             "title": (doc.get("bibliographic") or {}).get("title"),
+            "conf": conf,
+            "conf_kind": conf_kind if conf is not None else None,
         }
     except Exception:
         flags = empty
