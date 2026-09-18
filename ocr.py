@@ -12,6 +12,7 @@ M3: тяжёлый скан. Сначала калибровка — на нес
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import re
@@ -433,6 +434,112 @@ def find_weak_words(boxes: list[dict] | None) -> list[dict]:
               "left": b["left"], "top": b["top"], "width": b["width"], "height": b["height"]}
             for b in boxes
             if b["conf"] < WEAK_WORD_CONF and len(b["text"].strip(_STRIP)) >= WEAK_WORD_MIN_LEN]
+
+
+# ── Сверка текстового слоя с тем, что напечатано на странице ─────────────────
+#
+# Невидимый текст, лежащий поверх видимого, `core.find_hidden_text` не поймает:
+# под буквами там нарисованы настоящие буквы, перепад яркости есть. И битую
+# таблицу шрифта тоже не поймает — там текст честно нарисован, просто отдаётся
+# не теми буквами. Единственный способ убедиться, что слой говорит то же, что
+# напечатано, — прочитать напечатанное отдельно и сравнить.
+#
+# Проверка выборочная: распознать всю книгу ради проверки книги, которую не
+# надо распознавать, — потратить часы на то, от чего мы этой веткой уходим.
+LAYER_CHECK_PAGES = 3       # сколько страниц сверяем
+LAYER_CHECK_MIN_WORDS = 40  # на странице короче сравнивать нечего
+LAYER_CHECK_DPI = 200       # ниже 300 для сверки хватает: сличаем слова, не читаем книгу
+LAYER_MATCH_WATCH = 0.55    # порог откалиброван по корпусу, см. CHECKLIST.md
+# Ниже этого совпадения стоит заподозрить не документ, а перевёрнутую
+# страницу и перечитать её в других поворотах.
+LAYER_RETRY_BELOW = 0.80
+
+_LAYER_WORD_RE = re.compile(r"[а-яёa-z0-9]+", re.IGNORECASE)
+
+
+def _layer_words(text: str) -> collections.Counter:
+    return collections.Counter(w.lower() for w in _LAYER_WORD_RE.findall(text) if len(w) >= 3)
+
+
+def _match_rate(layer: collections.Counter, seen: collections.Counter) -> float:
+    """
+    Доля слов слоя, нашедшихся на картинке, с учётом кратности: слово,
+    которое в слое встречается трижды, а на странице однажды, засчитывается
+    один раз. Иначе размноженная в слое приписка пряталась бы за одним
+    настоящим вхождением.
+    """
+    total = sum(layer.values())
+    return sum((layer & seen).values()) / total if total else 0.0
+
+
+def verify_text_layer(doc, pages: list[dict], sample: int = LAYER_CHECK_PAGES) -> dict | None:
+    """
+    Сверяет текстовый слой PDF с тем, что видно на странице: несколько самых
+    насыщенных текстом страниц отрисовывается в картинку, читается Tesseract
+    и сравнивается со слоем по словам.
+
+    Считается доля слов слоя, которые нашлись и в прочитанном с картинки.
+    Направление важно: нас интересует не «всё ли прочиталось», а «есть ли в
+    слое то, чего на странице нет» — приписки, подменённый текст, буквы от
+    битой таблицы шрифта. Обратное направление (Tesseract не разобрал слово)
+    нас здесь не касается, это его проблема, а не документа.
+
+    Возвращает None, если проверка не выполнялась, — и говорит почему,
+    а не молчит с видом, будто всё проверено.
+    """
+    ok, why = tesseract_available()
+    if not ok:
+        return {"checked": 0, "reason": why, "pages": []}
+
+    candidates = sorted(
+        (p for p in pages
+         if sum(_layer_words(p.get("text") or "").values()) >= LAYER_CHECK_MIN_WORDS),
+        key=lambda p: -len(p.get("text") or ""))[:sample]
+    if not candidates:
+        return None
+
+    results = []
+    for p in candidates:
+        pno = p["page"]
+        try:
+            img = render_gray(doc[pno - 1], dpi=LAYER_CHECK_DPI)
+        except Exception:
+            continue
+        layer = _layer_words(p.get("text") or "")
+        if not layer:
+            continue
+        seen = _layer_words(run_tesseract(img)["text"])
+        rate = _match_rate(layer, seen)
+        # Альбомная таблица на книжной странице лежит боком: человек
+        # поворачивает голову, Tesseract с автосегментацией — нет, и выдаёт
+        # набор букв. Поймано на стр. 106 «Основ компьютерной разведки»:
+        # совпадение 0.005 при совершенно верном текстовом слое. Пробуем
+        # другие повороты, только если первый прочитался плохо — на обычной
+        # странице лишнего распознавания не будет. Взять лучший из поворотов
+        # безопасно: подменённый текст не совпадёт ни в одном из них.
+        if rate < LAYER_RETRY_BELOW:
+            for k in (2, 1, 3):
+                alt = _layer_words(run_tesseract(np.ascontiguousarray(np.rot90(img, k)))["text"])
+                alt_rate = _match_rate(layer, alt)
+                if alt_rate > rate:
+                    rate, seen = alt_rate, alt
+                if rate >= LAYER_RETRY_BELOW:
+                    break
+        missing = [w for w, n in (layer - seen).items()][:20]
+        results.append({"page": pno, "rate": round(rate, 3),
+                         "words": sum(layer.values()), "missing": missing})
+
+    if not results:
+        return None
+    worst = min(results, key=lambda r: r["rate"])
+    return {
+        "checked": len(results),
+        "reason": None,
+        "pages": results,
+        "worst_page": worst["page"],
+        "worst_rate": worst["rate"],
+        "mean_rate": round(sum(r["rate"] for r in results) / len(results), 3),
+    }
 
 
 def calibrate(doc, content_pages: list[int], pool=None, progress=None) -> dict:
