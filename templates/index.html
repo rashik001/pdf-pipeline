@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Конвейер машиночитаемых изданий</title>
-<link rel="stylesheet" href="/static/app.css?v=5">
+<link rel="stylesheet" href="/static/app.css?v=6">
 </head>
 <body>
 
@@ -317,7 +317,10 @@ async function loadHistory() {
     const d = await r.json();
     if (!d.items.length) { box.innerHTML = '<div class="empty">Пока пусто.</div>'; return; }
     box.innerHTML = `<table class="history-table">
-      <tr><th>Название</th><th>Тип</th><th>Стр.</th><th>Добавлено</th><th>Статус</th><th>Файлы</th></tr>
+      <thead><tr>
+        <th>Издание</th><th>Что это</th><th>Страниц</th><th>Загружено</th>
+        <th>Уверенность</th><th>Оценка</th><th>Скачать</th>
+      </tr></thead><tbody>
       ${d.items.map(i => {
         const title = i.title && i.title !== i.filename ? i.title : i.filename;
         const showFilename = title !== i.filename;
@@ -330,12 +333,16 @@ async function loadHistory() {
         <td><span class="tag ${i.tone}">${esc(i.label)}</span></td>
         <td>${i.pages || '—'}</td>
         <td class="col-date">${esc(i.added_at || '—')}</td>
+        <td class="col-conf">${i.conf == null
+          ? '<span class="conf-none">—</span>'
+          : `<div class="conf-value">${i.conf}%</div><div class="conf-kind">${esc(i.conf_kind || '')}</div>`}</td>
         <td><span class="status-pill ${STATUS_CLASS[tier] || 'status-good'}">${STATUS_LABEL[tier] || 'Отлично'}</span></td>
         <td>${i.extracted
           ? `<a class="btn" href="/download/${i.doc_id}/txt">TXT</a>${i.pdf ? ` <a class="btn" href="/download/${i.doc_id}/pdf">PDF</a>` : ''}${i.needs_review ? ` <a class="btn" href="/download/${i.doc_id}/review">review.md</a>` : ''}${i.ocr ? ' <span class="mini">распознано</span>' : ''}`
           : '<span class="mini">ждёт распознавания</span>'}</td>
       </tr>`;
       }).join('')}
+      </tbody>
     </table>`;
   } catch (e) {
     box.innerHTML = '<div class="empty">Не удалось загрузить список.</div>';
