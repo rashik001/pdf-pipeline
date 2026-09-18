@@ -2,6 +2,13 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 
+REM Установщик Tesseract часто не прописывает себя в PATH, а распознавание ищет
+REM его именно там. Добавляю стандартные папки установки в PATH на время работы
+REM программы — системный PATH при этом не меняется.
+if exist "C:\Program Files\Tesseract-OCR\tesseract.exe" set "PATH=%PATH%;C:\Program Files\Tesseract-OCR"
+if exist "C:\Program Files (x86)\Tesseract-OCR\tesseract.exe" set "PATH=%PATH%;C:\Program Files (x86)\Tesseract-OCR"
+if exist "%LOCALAPPDATA%\Programs\Tesseract-OCR\tesseract.exe" set "PATH=%PATH%;%LOCALAPPDATA%\Programs\Tesseract-OCR"
+
 REM Ищу подходящий интерпретатор. В PATH может оказаться слишком старый Python:
 REM код требует 3.10 или новее (аннотации вида `list[dict] | None`).
 REM Поэтому проверяю версию, а не просто наличие команды.

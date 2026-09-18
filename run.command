@@ -1,6 +1,13 @@
 #!/bin/bash
 cd "$(dirname "$0")"
 
+# Homebrew на Apple Silicon живёт в /opt/homebrew, на Intel — в /usr/local.
+# При запуске двойным кликом профиль подхватывается не всегда, а без этой
+# папки в PATH программа решит, что Tesseract не установлен.
+for _b in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+  [ -x "$_b" ] && eval "$("$_b" shellenv)" && break
+done
+
 # Ищу подходящий интерпретатор. Системный python3 в macOS может быть 3.9 —
 # на нём код падает при импорте: аннотации вида `list[dict] | None` появились
 # только в 3.10. Поэтому проверяю версию, а не просто наличие python3.
