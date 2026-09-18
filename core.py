@@ -10,6 +10,7 @@ import json
 import re
 from collections import Counter
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
 
 import numpy as np
@@ -82,6 +83,144 @@ def soft_clean(text: str) -> str:
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
+
+
+# Latin-1 Supplement — в русской книге таких букв быть не должно, зато
+# именно в этот диапазон попадают байты CP1251, прочитанные как Latin-1.
+# Нужна цепочка минимум из трёх букв подряд: испорченное русское слово
+# целиком лежит в этом диапазоне, а во французском или немецком тексте
+# буква с диакритикой стоит одна среди обычных латинских («Café»,
+# «Müller»). Без этого условия «Café» превращалось в «Cafй» — поймано на
+# проверке до того, как попало в работу: одиночная буква после замены
+# тривиально «стопроцентно кириллическая» и проходила проверку доли.
+_MOJIBAKE_RE = re.compile(r"[À-ÿ]{3,}")
+
+
+def fix_mojibake(text: str) -> tuple[str, int]:
+    """
+    Чинит порчу кодировки вида «Áîãäàí Êîâàëü÷óê» вместо «Богдан Ковальчук».
+
+    Механизм установлен точно, не угадан: у PDF в декоративном шрифте
+    заголовка (например, подшитый субсет «a_Assuan») битая таблица
+    ToUnicode, и байты CP1251 достаются читателю как Latin-1. Обратное
+    преобразование однозначное: latin1 -> cp1251. Найдено на двух реальных
+    детских книгах, и там же подтверждено независимо — то же имя автора на
+    последней странице набрано другим шрифтом и читается верно.
+
+    Подставляется только если результат стал кириллицей — та же защита, что
+    у `fix_homoglyphs`: не превращать случайно настоящий французский или
+    немецкий текст в кашу.
+    """
+    fixes = 0
+
+    def repl(m: re.Match) -> str:
+        nonlocal fixes
+        s = m.group(0)
+        try:
+            candidate = s.encode("latin1").decode("cp1251")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            return s
+        if _cyr_share(candidate) < 0.9:
+            return s
+        fixes += 1
+        return candidate
+
+    return _MOJIBAKE_RE.sub(repl, text), fixes
+
+
+def text_from_geometry(boxes: list[dict], line_tol: float = 3.0) -> str:
+    """
+    Собирает текст страницы по координатам слов: слова с одинаковой
+    вертикальной позицией — одна строка, строки идут сверху вниз.
+
+    Зачем не взять просто сырое извлечение: оно разбивает на строки по
+    пробелам в вёрстке. В книге с выключкой по ширине («Внутри было
+    прохладно и безопасно» — все пять слов на одной строке, y=183, но с
+    широкими пробелами) получался столбик из отдельных слов, а синтезатор
+    речи для незрячего читателя делает паузу на каждой строке, то есть
+    после каждого слова. Просто склеить все строки подряд тоже нельзя:
+    в выходных данных каталога фамилии стоят на разных строках, и
+    слипаться в один абзац они не должны — проверено на реальном
+    каталоге Штиглица.
+
+    Абзац отделяется там, где вертикальный промежуток между строками
+    заметно больше обычного межстрочного для этой страницы.
+    """
+    if not boxes:
+        return ""
+    lines: dict[int, list[dict]] = {}
+    for b in boxes:
+        lines.setdefault(round(b["top"] / line_tol), []).append(b)
+
+    keys = sorted(lines)
+    tops = [min(b["top"] for b in lines[k]) for k in keys]
+    gaps = [b - a for a, b in zip(tops, tops[1:])]
+    typical = sorted(gaps)[len(gaps) // 2] if gaps else 0.0
+
+    out: list[str] = []
+    for n, k in enumerate(keys):
+        row = " ".join(b.get("text") or "" for b in sorted(lines[k], key=lambda b: b["left"]))
+        if n and typical and (tops[n] - tops[n - 1]) > 1.6 * typical:
+            out.append("")          # пустая строка — граница абзаца
+        out.append(row.strip())
+    return "\n".join(x for x in out if x is not None).strip()
+
+
+_ORDER_WORD_RE = re.compile(r"\w+", re.UNICODE)
+
+
+def word_order_differs(layout_text: str, raw_text: str) -> bool:
+    """
+    Признак того, что два способа извлечения разошлись именно в порядке
+    слов, а не в содержании: набор слов совпадает точь-в-точь, а
+    последовательность разная. Значит один из двух точно перепутал
+    порядок — какой именно, решает `order_by_geometry`, не догадка.
+    """
+    lw = _ORDER_WORD_RE.findall(layout_text.lower())
+    rw = _ORDER_WORD_RE.findall(raw_text.lower())
+    return bool(lw) and bool(rw) and sorted(lw) == sorted(rw) and lw != rw
+
+
+def geometric_word_order(boxes: list[dict], line_tol: float = 3.0) -> list[str]:
+    """
+    Порядок слов, каким он физически стоит на странице: сверху вниз по
+    строкам, внутри строки слева направо. Берётся из координат слов самого
+    PDF (те же, что использует детектор таблиц) — это не эвристика о
+    правильном чтении, а измерение по странице.
+    """
+    ws = sorted(boxes, key=lambda b: (round(b["top"] / line_tol), b["left"]))
+    words: list[str] = []
+    for b in ws:
+        words += _ORDER_WORD_RE.findall((b.get("text") or "").lower())
+    return words
+
+
+def order_by_geometry(layout_text: str, raw_text: str, boxes: list[dict]) -> bool:
+    """
+    Решает, чей порядок слов ближе к физической странице. Возвращает True,
+    если правее сырое извлечение (тогда его и надо брать).
+
+    Зачем понадобилось: pymupdf4llm путает порядок там, где абзац в PDF
+    оформлен необычно — по одному слову на строку (декоративный приём,
+    встречается в детских книгах). «Внутри было прохладно и безопасно»
+    превращалось в «было и безопасно. Внутри прохладно»: слова целые,
+    набор тот же, поэтому ни словарь, ни соотношение длин это не ловят.
+
+    Но обратное тоже бывает, и чаще: на обычной странице с заданиями
+    сырое извлечение выдавало текст почти задом наперёд, а разметчик был
+    прав. Сначала было сделано «сырое всегда правее» — на реальном
+    прогоне это испортило 6 книг из 19, поймано сравнением с прошлым
+    результатом. Поэтому решает не предположение, а измерение: чей
+    порядок ближе к порядку слов по координатам на странице.
+    """
+    geom = geometric_word_order(boxes)
+    if not geom:
+        return False
+    lw = _ORDER_WORD_RE.findall(layout_text.lower())
+    rw = _ORDER_WORD_RE.findall(raw_text.lower())
+    to_layout = SequenceMatcher(None, geom, lw).ratio()
+    to_raw = SequenceMatcher(None, geom, rw).ratio()
+    return to_raw > to_layout
 
 
 # латинские буквы, неотличимые на вид от кириллических
@@ -703,6 +842,12 @@ DICT_MIN_PAGE_WORDS = 15     # меньше слов на странице — �
 DICT_WATCH_RATE = 85.0       # ниже — «стоит посмотреть» (ниже худшей нормальной книги)
 DICT_URGENT_RATE = 70.0      # ниже — «срочно», запас на случай реально плохого прохода
 DICT_WORD_RE = re.compile(r"[а-яё]+(?:-[а-яё]+)*", re.IGNORECASE)
+# Знак ударения (U+0301) — отдельный символ поверх буквы, а не часть буквы.
+# В детских книгах и словарях он стоит сплошь, и слово «цви́ркали» разрывалось
+# на «цви» и «ркали»: обе половины честно не находились в словаре и попадали
+# в отчёт как подозрительные, хотя слово целое и верное. В сам текст не лезем —
+# ударение там на месте и нужно; убираем только перед сверкой со словарём.
+_STRESS_RE = re.compile("[\u0300\u0301\u0341]")
 DICT_SHOW_LIMIT = 60         # сколько редких слов показывать в review.md
 
 _MORPH = None
@@ -729,7 +874,7 @@ def dictionary_check(pages: list[dict]) -> dict | None:
     for p in pages:
         text = p.get("text") or ""
         page_no = p.get("page")
-        words = [w.lower() for w in DICT_WORD_RE.findall(text) if len(w) >= 3]
+        words = [w.lower() for w in DICT_WORD_RE.findall(_STRESS_RE.sub("", text)) if len(w) >= 3]
         if not words:
             continue
         for w in words:
@@ -793,6 +938,7 @@ def classify_review_tier(record: dict) -> tuple[str, list[str]]:
     stats = record.get("stats") or {}
 
     fallback_pages = [p["page"] for p in pages if p.get("origin") == "raw_fallback"]
+    reorder_pages = [p["page"] for p in pages if p.get("origin") == "raw_reorder_fix"]
     weak_words = stats.get("weak_words") or []
     weak_pages = stats.get("weak_pages") or []
     mean_conf = stats.get("mean_conf")
@@ -806,6 +952,10 @@ def classify_review_tier(record: dict) -> tuple[str, list[str]]:
         urgent_reasons.append(f"страниц с низкой уверенностью: {len(weak_pages)}")
     if fallback_pages:
         urgent_reasons.append(f"сырое извлечение вместо разметки на {len(fallback_pages)} стр.")
+    if reorder_pages:
+        minor_reasons.append(
+            f"порядок слов перепутан разметчиком и исправлен на {len(reorder_pages)} стр. "
+            "(слова те же, порядок восстановлен по координатам слов в PDF)")
     if dict_check and dict_check["rate"] < DICT_URGENT_RATE:
         urgent_reasons.append(
             f"словарь узнал только {dict_check['rate']}% слов по всей книге — "
@@ -834,6 +984,22 @@ def classify_review_tier(record: dict) -> tuple[str, list[str]]:
     return "чисто", []
 
 
+def _plural(n: int, one: str, few: str, many: str) -> str:
+    """
+    Русское склонение после числа: 1 место, 2 места, 5 мест. Отчёт читает
+    человек, и «2 мест» в нём выглядит как недоделка, даже если по сути всё
+    верно.
+    """
+    if n % 100 in (11, 12, 13, 14):
+        return many
+    last = n % 10
+    if last == 1:
+        return one
+    if last in (2, 3, 4):
+        return few
+    return many
+
+
 def build_review_report(record: dict) -> dict:
     """
     Возвращает {"needs_review": bool, "tier": "срочно"|"стоит_посмотреть"|"чисто",
@@ -848,8 +1014,10 @@ def build_review_report(record: dict) -> dict:
     table_pages = [p["page"] for p in pages if (p.get("hazards") or {}).get("table_like")]
     formula_pages = [p["page"] for p in pages if (p.get("hazards") or {}).get("formula_like")]
     fallback_pages = [p["page"] for p in pages if p.get("origin") == "raw_fallback"]
+    reorder_pages = [p["page"] for p in pages if p.get("origin") == "raw_reorder_fix"]
     weak_words = stats.get("weak_words") or []
     weak_pages = stats.get("weak_pages") or []
+    mojibake_fixes = stats.get("mojibake_fixes") or 0
 
     tier, reasons = classify_review_tier(record)
     needs_review = tier != "чисто"
@@ -884,6 +1052,26 @@ def build_review_report(record: dict) -> dict:
                    "Разметчик отдал подозрительно мало текста для этой страницы, подставлен "
                    "сырой текст без структуры — могли потеряться заголовки. Страницы: "
                    + ", ".join(f"стр. {p}" for p in fallback_pages), ""]
+    if mojibake_fixes:
+        lines += ["## Порча кодировки — исправлено", "",
+                   f"В тексте нашлось {mojibake_fixes} "
+                   f"{_plural(mojibake_fixes, 'место', 'места', 'мест')} вида "
+                   "«Áîãäàí Êîâàëü÷óê» вместо "
+                   "«Богдан Ковальчук»: у шрифта внутри PDF испорчена таблица соответствия "
+                   "букв, и текстовый слой отдаёт русские буквы как набор латинских. "
+                   "Преобразование обратное и однозначное — не догадка, а расшифровка, — "
+                   "поэтому исправлено молча. Сверить один раз всё равно стоит.", ""]
+    if reorder_pages:
+        lines += ["## Порядок слов был перепутан — исправлено", "",
+                   "На этих страницах абзац выключен по ширине: пробелы между словами "
+                   "растянуты до края строки. Разметчик принимает такие широкие пробелы за "
+                   "границы колонок и собирает текст по мнимым колонкам, а не слева направо — "
+                   "каждое слово при этом прочитано верно. Набор слов на странице сверен: он совпадает "
+                   "полностью, только очерёдность была другой. Порядок восстановлен по "
+                   "координатам слов на странице: слова с одинаковой высотой — одна строка, "
+                   "строки сверху вниз, то есть так, как текст физически напечатан. "
+                   "Стоит один раз сверить с оригиналом. Страницы: "
+                   + ", ".join(f"стр. {p}" for p in reorder_pages), ""]
     if weak_words:
         lines += ["## Слова с низкой уверенностью", "",
                    "Отдельные слова, не вся страница целиком — страница может читаться "
@@ -986,7 +1174,7 @@ def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
         # версии до 1.28 ничего сами не распознают, параметра у них нет
         chunks = pymupdf4llm.to_markdown(str(path), page_chunks=True)
 
-    pages, md_parts, fallbacks, homoglyph_fixes = [], [], 0, 0
+    pages, md_parts, fallbacks, reorder_fixes, homoglyph_fixes, mojibake_fixes = [], [], 0, 0, 0, 0
     for i, ch in enumerate(chunks, start=1):
         clean = soft_clean(ch.get("text") or "")
         raw = raw_pages[i - 1] if i <= len(raw_pages) else ""
@@ -994,6 +1182,11 @@ def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
         if len(clean) < 0.5 * len(raw) and len(raw) >= 40:
             clean, origin = raw, "raw_fallback"
             fallbacks += 1
+        elif word_order_differs(clean, raw) and order_by_geometry(
+                clean, raw, word_boxes[i - 1] if i <= len(word_boxes) else []):
+            clean, origin = text_from_geometry(
+                word_boxes[i - 1] if i <= len(word_boxes) else []), "raw_reorder_fix"
+            reorder_fixes += 1
 
         # Текстовый слой не обязательно набран вручную — PDF мог получить его
         # от стороннего OCR ещё до нас (выдаёт метаданные: producer вроде
@@ -1003,6 +1196,12 @@ def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
         # тот же случай, та же уже проверенная функция.
         clean, hg = fix_homoglyphs(clean)
         homoglyph_fixes += hg
+
+        # Порча кодировки от битой таблицы шрифта в самом PDF — только в M1:
+        # распознавание (M2/M3) отдаёт текст сразу в UTF-8 и такой порчи
+        # физически не даёт, там эта проверка была бы кодом про невозможное.
+        clean, mj = fix_mojibake(clean)
+        mojibake_fixes += mj
 
         boxes = word_boxes[i - 1] if i <= len(word_boxes) else []
         table = detect_table(boxes, line_tol=3, min_gap_abs=6)
@@ -1046,7 +1245,9 @@ def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
             "words": len(txt.split()),
             "empty_pages": sum(1 for p in pages if p["chars"] == 0),
             "raw_fallback_pages": fallbacks,
+            "reorder_fixed_pages": reorder_fixes,
             "homoglyph_fixes": homoglyph_fixes,
+            "mojibake_fixes": mojibake_fixes,
             "table_pages": [p["page"] for p in pages if p["hazards"]["table_like"]],
             "formula_pages": [p["page"] for p in pages if p["hazards"]["formula_like"]],
             "dict_check": dictionary_check(pages),
