@@ -692,6 +692,117 @@ def detect_third_party_ocr(doc) -> str | None:
     return None
 
 
+# ── Невидимый текст в PDF с текстовым слоем ──────────────────────────────────
+#
+# Страница выглядит нормально, а в текстовом слое под ней лежит что-то другое.
+# В машиночитаемом издании это опаснее, чем битая буква: человек смотрит на
+# страницу и видит порядок, а нейросеть читает и цитирует то, чего на странице
+# нет. Проверка обязана быть в M1: у распознанных сканов (M2/M3) весь слой
+# невидимый по устройству — так и делается PDF с поиском, — и там этот признак
+# не значит ничего.
+#
+# Режим отрисовки текста 3 — «не рисовать» (PDF 32000-1, таблица 106).
+HIDDEN_RENDER_MODE = 3
+# Ниже этой непрозрачности текст на странице уже не различить.
+HIDDEN_MAX_OPACITY = 0.05
+HIDDEN_SHOW_CHARS = 200
+
+
+def _span_text(span: dict) -> str:
+    """Собирает строку из символов спана: в texttrace они лежат по одному."""
+    out = []
+    for ch in span.get("chars") or []:
+        code = ch[0] if isinstance(ch, (list, tuple)) else None
+        if isinstance(code, int) and code > 31:
+            out.append(chr(code))
+    return "".join(out).strip()
+
+
+def _looks_invisible(span: dict) -> bool:
+    """
+    Невидимый текст: либо явный режим «не рисовать», либо прозрачность почти
+    ноль. Цвет здесь сознательно не проверяется: белый текст на тёмной плашке —
+    обычная вёрстка заголовков и шапок таблиц, в корпусе такого нашлось 25
+    мест в двух книгах, и по цвету они все попали бы в подозрительные.
+    """
+    if span.get("type") == HIDDEN_RENDER_MODE:
+        return True
+    opacity = span.get("opacity")
+    return (1.0 if opacity is None else opacity) <= HIDDEN_MAX_OPACITY
+
+
+def find_hidden_text(doc) -> list[dict]:
+    """
+    Ищет страницы, где рядом с обычным видимым текстом лежит невидимый.
+
+    Признак — смешение на одной странице, и это не придирка: в реальном
+    корпусе из 20 книг (686 страниц) страница была либо целиком видимой
+    (обычная вёрстка), либо целиком невидимой (скан с текстовым слоем — так и
+    делается PDF с поиском). Ни одной смешанной не нашлось, то есть ложных
+    срабатываний у признака нет, а поймать он должен именно приписку: текст,
+    которого человек на странице не видит, а машина прочитает и процитирует.
+
+    Возвращает сам спрятанный текст, а не «обнаружено подозрительное»: решать,
+    приписка это или особенность вёрстки, человеку, и решать он должен по
+    тому, что там написано.
+    """
+    found = []
+    for pno in range(doc.page_count):
+        page = doc[pno]
+        try:
+            spans = page.get_texttrace()
+        except Exception:
+            continue
+        visible = hidden = False
+        texts = []
+        for sp in spans:
+            if _looks_invisible(sp):
+                hidden = True
+                text = _span_text(sp)
+                if text:
+                    texts.append(text)
+            elif _span_text(sp):
+                visible = True
+        if not (visible and hidden and texts):
+            continue
+        joined = " ".join(texts)
+        found.append({
+            "page": pno + 1,
+            "text": joined[:HIDDEN_SHOW_CHARS],
+            "truncated": len(joined) > HIDDEN_SHOW_CHARS,
+            "spans": len(texts),
+        })
+    return found
+
+
+def text_layer_is_invisible(doc) -> bool:
+    """
+    Весь текстовый слой книги невидим — значит страницы это картинки, а текст
+    под ними кто-то уже распознал до нас. Сам по себе это не дефект, так
+    устроен любой PDF с поиском. Но относиться к такому тексту надо как к
+    выводу чужого распознавания, а не к набранному вручную: там свои ошибки,
+    и наши проверки для распознанного к нему применимы, а презумпция «в
+    текстовом слое написано то, что напечатано» — нет.
+
+    Нужно потому, что метаданные молчат: обе копии каталога «Сина» в корпусе
+    пришли без единого следа инструмента в producer/creator, и
+    `detect_third_party_ocr` на них не срабатывает.
+    """
+    seen_text = False
+    for pno in range(doc.page_count):
+        try:
+            spans = doc[pno].get_texttrace()
+        except Exception:
+            continue
+        for sp in spans:
+            if not _span_text(sp):
+                continue
+            seen_text = True
+            if not _looks_invisible(sp):
+                return False
+    return seen_text
+
+
 def triage(path: Path, original_name: str | None = None) -> dict:
     """M0. Определяет: текстовый PDF, обычный скан или тяжёлый скан."""
     name = original_name or path.name
@@ -837,6 +948,11 @@ URGENT_CONF_THRESHOLD = 80.0   # ниже — явно плохой проход
 #   2) общий процент по книге — только как страховка от явно провального
 #      распознавания целиком, порог откалиброван по факту: худшая из
 #      реально проверенных нормальных книг — 88.6%.
+# Ниже этой доли совпадения слоя с напечатанным — уже не «книга со сложной
+# вёрсткой», а расхождение. Порог поставлен ниже худшей из реально проверенных
+# книг (0.576 — скан с чужим распознаванием), калибровка в CHECKLIST.md.
+LAYER_MATCH_URGENT = 0.50
+
 DICT_MIN_WORDS = 50          # меньше слов по всей книге — считать нечего
 DICT_MIN_PAGE_WORDS = 15     # меньше слов на странице — не группировать отдельно
 DICT_WATCH_RATE = 85.0       # ниже — «стоит посмотреть» (ниже худшей нормальной книги)
@@ -952,6 +1068,27 @@ def classify_review_tier(record: dict) -> tuple[str, list[str]]:
         urgent_reasons.append(f"страниц с низкой уверенностью: {len(weak_pages)}")
     if fallback_pages:
         urgent_reasons.append(f"сырое извлечение вместо разметки на {len(fallback_pages)} стр.")
+    hidden = stats.get("hidden_text") or []
+    if hidden:
+        # Самый тяжёлый из возможных случаев: человек видит одно, машина
+        # читает другое. Это не «стоит посмотреть при случае».
+        pages_list = ", ".join(f"стр. {h['page']}" for h in hidden[:5])
+        leaked = sum(1 for h in hidden if h.get("in_output"))
+        tail = (f"из них попало в наш текст: {leaked} стр." if leaked
+                else "в наш текст не попало, но лежит в самом PDF")
+        urgent_reasons.append(
+            f"невидимый текст поверх обычного на {len(hidden)} стр. ({pages_list}); "
+            + tail)
+    if stats.get("invisible_layer"):
+        minor_reasons.append(
+            "весь текстовый слой невидим — страницы это картинки, а текст под ними "
+            "распознал кто-то до нас: относиться к нему надо как к распознанному")
+    layer = stats.get("layer_check") or {}
+    if layer.get("pages") and layer.get("worst_rate") is not None \
+            and layer["worst_rate"] < LAYER_MATCH_URGENT:
+        urgent_reasons.append(
+            f"текстовый слой расходится с напечатанным на стр. {layer['worst_page']}: "
+            f"на странице нашлось лишь {layer['worst_rate']*100:.0f}% слов слоя")
     if reorder_pages:
         minor_reasons.append(
             f"порядок слов перепутан разметчиком и исправлен на {len(reorder_pages)} стр. "
@@ -1052,6 +1189,54 @@ def build_review_report(record: dict) -> dict:
                    "Разметчик отдал подозрительно мало текста для этой страницы, подставлен "
                    "сырой текст без структуры — могли потеряться заголовки. Страницы: "
                    + ", ".join(f"стр. {p}" for p in fallback_pages), ""]
+    hidden = stats.get("hidden_text") or []
+    if hidden:
+        lines += ["## Невидимый текст на странице — прочитайте, что там написано", "",
+                   "На этих страницах поверх обычного текста лежит текст, который на "
+                   "странице не виден: в PDF он помечен «не рисовать» или сделан "
+                   "полностью прозрачным. Человек, листая книгу, его не увидит, а "
+                   "программа — увидит. Про каждую строку ниже отдельно сказано, "
+                   "попала ли она в наш текст: разметчик невидимое иногда "
+                   "выбрасывает. Но даже не попавшее остаётся в самом PDF и "
+                   "достанется любому другому инструменту, который откроет файл — "
+                   "в том числе нейросети, которая будет это издание читать. "
+                   "Программа ничего не удаляет и не правит: приписка это, остаток "
+                   "вёрстки или служебная пометка — видно только по содержанию. "
+                   "Прочитайте и решите сами.", ""]
+        for h in hidden:
+            tail = "…" if h.get("truncated") else ""
+            where = "попало в наш текст" if h.get("in_output") else "в наш текст не попало"
+            lines.append(f"- стр. {h['page']} ({where}): «{h['text']}{tail}»")
+        lines.append("")
+
+    if stats.get("invisible_layer"):
+        lines += ["## Текст в этой книге не набран, а распознан до нас", "",
+                   "Весь текстовый слой помечен как невидимый — значит страницы это "
+                   "картинки, а текст под ними получен чьим-то распознаванием. "
+                   "Метаданные файла об этом молчат, признак найден по самому слою. "
+                   "Относиться к такому тексту надо как к выводу распознавания: там "
+                   "бывают пропущенные и слипшиеся слова, и презумпция «в слое "
+                   "написано ровно то, что напечатано» к нему не применима.", ""]
+
+    layer = stats.get("layer_check") or {}
+    if layer:
+        lines += ["## Сверка текстового слоя с тем, что напечатано", ""]
+        if layer.get("reason"):
+            lines += [f"Не выполнялась: {layer['reason']}. Это единственная проверка, "
+                       "которая читает саму картинку страницы; без неё расхождение между "
+                       "слоем и печатью остаётся незамеченным.", ""]
+        elif layer.get("pages"):
+            lines += [f"Проверено страниц: {layer['checked']} (самые насыщенные текстом). "
+                       "Страница отрисовывается в картинку, читается распознаванием и "
+                       "сравнивается со слоем по словам. Считается доля слов слоя, "
+                       "которые нашлись и на картинке: ищем не огрехи распознавания, а "
+                       "то, чего на странице нет, а в слое есть.", ""]
+            for r in layer["pages"]:
+                mark = " ← смотреть" if r["rate"] < LAYER_MATCH_URGENT else ""
+                lines.append(f"- стр. {r['page']}: совпало {r['rate']*100:.0f}% слов "
+                              f"из {r['words']}{mark}")
+            lines.append("")
+
     if mojibake_fixes:
         lines += ["## Порча кодировки — исправлено", "",
                    f"В тексте нашлось {mojibake_fixes} "
@@ -1138,7 +1323,7 @@ def build_review_report(record: dict) -> dict:
     return {"needs_review": needs_review, "tier": tier, "reasons": reasons, "markdown": "\n".join(lines)}
 
 
-def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
+def extract_text(path: Path, out_dir: Path, tri: dict, verify_layer: bool = True) -> dict:
     """M1. Извлечение текста из PDF с текстовым слоем."""
     import pymupdf4llm
 
@@ -1212,6 +1397,40 @@ def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
         if clean:
             md_parts.append(clean)
 
+    # Приписка в невидимом слое: страница выглядит нормально, а машина читает
+    # и цитирует то, чего на ней нет. Проверка дешёвая (весь корпус — секунда)
+    # и не требует ничего, кроме самого PDF.
+    doc = pymupdf.open(path)
+    try:
+        hidden = find_hidden_text(doc)
+        invisible_layer = text_layer_is_invisible(doc)
+
+        # Попал ли спрятанный текст в наш результат — вопрос отдельный, и
+        # отвечать на него надо фактом, а не «наверное, попал». Разметчик
+        # pymupdf4llm невидимый текст иногда выбрасывает, а сырое извлечение
+        # (пути raw_fallback и raw_reorder_fix) берёт всё подряд. Проверено:
+        # на подложенной странице разметчик приписку отбросил, get_text —
+        # оставил. Так что смотрим в тот текст, который реально записан.
+        by_page = {p["page"]: (p.get("text") or "") for p in pages}
+        for h in hidden:
+            probe = " ".join((h.get("text") or "").split()[:6]).lower()
+            page_text = " ".join(by_page.get(h["page"], "").split()).lower()
+            h["in_output"] = bool(probe) and probe in page_text
+
+        # Сверка слоя с напечатанным требует Tesseract и нескольких секунд,
+        # поэтому её можно выключить; выключенная — так и записывается, без
+        # вида, будто проверена.
+        layer_check = None
+        if verify_layer:
+            try:
+                import ocr as _ocr
+                layer_check = _ocr.verify_text_layer(doc, pages)
+            except Exception as e:
+                layer_check = {"checked": 0, "pages": [],
+                                "reason": f"проверка не отработала ({type(e).__name__})"}
+    finally:
+        doc.close()
+
     md = "\n\n".join(md_parts)
     txt = soft_clean(strip_markup(md))
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -1248,6 +1467,9 @@ def extract_text(path: Path, out_dir: Path, tri: dict) -> dict:
             "reorder_fixed_pages": reorder_fixes,
             "homoglyph_fixes": homoglyph_fixes,
             "mojibake_fixes": mojibake_fixes,
+            "hidden_text": hidden,
+            "invisible_layer": invisible_layer,
+            "layer_check": layer_check,
             "table_pages": [p["page"] for p in pages if p["hazards"]["table_like"]],
             "formula_pages": [p["page"] for p in pages if p["hazards"]["formula_like"]],
             "dict_check": dictionary_check(pages),

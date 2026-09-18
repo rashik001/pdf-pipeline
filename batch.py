@@ -69,7 +69,8 @@ def find_pdfs(folder: Path) -> list[Path]:
     return found
 
 
-def process_one(path: Path, doc_id: str, do_ocr: bool, force: bool) -> tuple[str, dict]:
+def process_one(path: Path, doc_id: str, do_ocr: bool, force: bool,
+                verify_layer: bool = True) -> tuple[str, dict]:
     """
     Обработать один файл. Возвращает (что сделали, паспорт триажа).
     Что сделали: "пропущен" | "триаж" | "текст" | "распознан" | "ошибка".
@@ -98,7 +99,7 @@ def process_one(path: Path, doc_id: str, do_ocr: bool, force: bool) -> tuple[str
     verdict = tri.get("verdict")
 
     if verdict == "TEXT":
-        core.extract_text(stored, out_dir, tri)
+        core.extract_text(stored, out_dir, tri, verify_layer=verify_layer)
         return "текст", tri
 
     if verdict in ("SCAN", "SCAN_HARD", "TEXT_BROKEN") and tri.get("content_pages"):
@@ -240,6 +241,9 @@ def main() -> int:
                     help="обработать заново даже то, что уже в data/out")
     ap.add_argument("--registry", action="store_true",
                     help="только пересобрать реестр, ничего не обрабатывая")
+    ap.add_argument("--no-layer-check", action="store_true",
+                    help="не сверять текстовый слой с напечатанным на странице "
+                         "(сверка требует Tesseract и добавляет секунды 3-5 на книгу)")
     args = ap.parse_args()
 
     if args.registry:
@@ -274,6 +278,8 @@ def main() -> int:
 
     print(f"Файлов найдено: {len(pdfs)}   папка: {folder}")
     print("Распознавание сканов: " + ("включено" if args.ocr else "выключено (--ocr)"))
+    print("Сверка текстового слоя с напечатанным: "
+          + ("выключена (--no-layer-check)" if args.no_layer_check else "включена"))
     print()
 
     counters: dict[str, int] = {}
@@ -293,7 +299,8 @@ def main() -> int:
                 action = "дубликат"
                 print(f"          тот же файл, что и «{seen[doc_id]}» — пропускаю")
             else:
-                action, tri = process_one(path, doc_id, do_ocr=args.ocr, force=args.force)
+                action, tri = process_one(path, doc_id, do_ocr=args.ocr, force=args.force,
+                                          verify_layer=not args.no_layer_check)
                 seen[doc_id] = tri.get("filename", "")
                 print(f"          {VERDICT_LABELS.get(tri.get('verdict'), '?')}, "
                       f"{tri.get('pages')} стр. — {action} за {time.time() - t0:.1f}с")
