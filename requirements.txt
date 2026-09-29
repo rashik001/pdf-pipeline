@@ -8,3 +8,4 @@ scipy>=1.11
 pillow>=10.0
 pymorphy3>=2.0
 pymorphy3-dicts-ru>=2.4
+markdown>=3.5

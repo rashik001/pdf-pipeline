@@ -114,7 +114,8 @@ pdf-pipeline/
     ├── uploads/<doc_id>.pdf         исходники, doc_id = sha256[:16]
     └── out/<doc_id>/
         ├── document.json             полный паспорт документа
-        ├── book.txt / book.md
+        ├── book.txt / book.md / book.html
+        ├── images/ + images.json + images.md   картинки (images.py)
         └── triage.json
 ```
 

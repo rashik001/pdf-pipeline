@@ -1323,6 +1323,27 @@ def build_review_report(record: dict) -> dict:
     return {"needs_review": needs_review, "tier": tier, "reasons": reasons, "markdown": "\n".join(lines)}
 
 
+def add_book_extras(path: Path, out_dir: Path, tri: dict, record: dict, pages: list[dict]) -> None:
+    """
+    Дополнительные выдачи к тексту: книга в HTML и вынутые картинки. Одна
+    общая точка для M1 и M2/M3, чтобы форматы не расходились между способами
+    обработки. Ошибка здесь не должна отнять у читателя основной текст, но и не
+    молчит: она пишется в document.json.
+    """
+    import htmlout
+    import images
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        htmlout.write_book_html(out_dir, (record.get("bibliographic") or {}).get("title") or "", pages)
+        record["html"] = True
+    except Exception as e:
+        record["html"] = False
+        record["html_error"] = f"{type(e).__name__}: {e}"
+    rec = images.extract_images(path, out_dir, tri)
+    record["images"] = {"count": rec["count"], "scan_pages": len(rec["scan_pages_skipped"]),
+                        "problems": len(rec["problems"])}
+
+
 def extract_text(path: Path, out_dir: Path, tri: dict, verify_layer: bool = True) -> dict:
     """M1. Извлечение текста из PDF с текстовым слоем."""
     import pymupdf4llm
@@ -1479,6 +1500,7 @@ def extract_text(path: Path, out_dir: Path, tri: dict, verify_layer: bool = True
         "links": [],
     }
 
+    add_book_extras(path, out_dir, tri, record, pages)
     review = build_review_report(record)
     record["review"] = {"needs_review": review["needs_review"], "tier": review["tier"], "reasons": review["reasons"]}
 

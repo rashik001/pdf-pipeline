@@ -1001,6 +1001,7 @@ def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
         except Exception as e:
             record["pipeline"]["searchable_pdf_error"] = f"{type(e).__name__}: {e}"
 
+        core.add_book_extras(path, out_dir, tri, record, pages)
         review = core.build_review_report(record)
         record["review"] = {"needs_review": review["needs_review"], "tier": review["tier"], "reasons": review["reasons"]}
 
