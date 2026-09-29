@@ -138,7 +138,7 @@ FLAT_SHARE = 0.75
 FLAT_TOLERANCE = 25
 
 
-def _dense_regions(rgb: "np.ndarray") -> list[tuple[float, float, float, float]]:
+def _dense_regions(rgb: "np.ndarray", diff: int = DIFF_FROM_PAPER) -> list[tuple[float, float, float, float]]:
     """
     Плотные пятна: фотографии и цветные вставки, целиком закрашивающие свой прямоугольник. Возвращает прямоугольники
     в долях страницы (x0, y0, x1, y1). Бумага определяется по самым светлым
@@ -149,7 +149,7 @@ def _dense_regions(rgb: "np.ndarray") -> list[tuple[float, float, float, float]]
     luma = rgb.mean(axis=2)
     light = luma >= np.percentile(luma, 95) - 10
     paper = np.median(rgb[light], axis=0)
-    nonpaper = np.abs(rgb.astype(np.int16) - paper).max(axis=2) > DIFF_FROM_PAPER
+    nonpaper = np.abs(rgb.astype(np.int16) - paper).max(axis=2) > diff
 
     bh, bw = h // BLOCK, w // BLOCK
     if bh < 4 or bw < 4:
@@ -182,7 +182,7 @@ MERGE_GAP = 0.012            # зазор (доля высоты), через к
 MIN_INK = 0.10               # доля «небумажных» пикселей в найденном прямоугольнике
 
 
-def _ink_regions(rgb: "np.ndarray") -> list[tuple[float, float, float, float]]:
+def _ink_regions(rgb: "np.ndarray", diff: int = DIFF_FROM_PAPER) -> list[tuple[float, float, float, float]]:
     """
     Иллюстрации на белом поле (акварель, рисунок): пятно занимает не весь свой
     прямоугольник, поэтому плотными блоками их не взять. Здесь буквы отбрасываются
@@ -195,7 +195,7 @@ def _ink_regions(rgb: "np.ndarray") -> list[tuple[float, float, float, float]]:
     luma = rgb.mean(axis=2)
     light = luma >= np.percentile(luma, 95) - 10
     paper = np.median(rgb[light], axis=0)
-    ink = np.abs(rgb.astype(np.int16) - paper).max(axis=2) > DIFF_FROM_PAPER
+    ink = np.abs(rgb.astype(np.int16) - paper).max(axis=2) > diff
 
     labels, n = ndi.label(ink, structure=np.ones((3, 3)))
     if n == 0:
@@ -233,12 +233,17 @@ def _overlap(a, b) -> float:
     return inter / small if small > 0 else 0.0
 
 
-def detect_picture_regions(page, words: list[tuple[float, float, float, float]]) -> list[tuple[float, float, float, float]]:
+def detect_picture_regions(page, words: list[tuple[float, float, float, float]]) -> list[tuple[tuple[float, float, float, float], str]]:
     """Два детектора вместе; если прямоугольники накрывают друг друга — остаётся больший."""
     def render(dpi):
         pm = page.get_pixmap(dpi=dpi, alpha=False)
         return np.frombuffer(pm.samples, dtype=np.uint8).reshape(pm.h, pm.w, 3)
-    found = sorted(_dense_regions(render(DETECT_DPI)) + _ink_regions(render(INK_DPI)),
+    coarse = render(DETECT_DPI)
+    if (coarse.mean(axis=2) < COVER_LUMA).mean() > COVER_SHARE:
+        return []      # страница почти целиком тёмная/цветная (обложка, фотоплёнка): картинка — сама страница
+    paper = _paper_color(coarse)
+    ink_img = render(min(INK_DPI, int(MAX_INK_SIDE / max(page.rect.width, page.rect.height) * 72)))
+    found = sorted(_dense_regions(coarse) + _ink_regions(ink_img) + _ink_regions(ink_img, PALE_DIFF),
                    key=lambda r: -(r[2] - r[0]) * (r[3] - r[1]))
     out: list[tuple[float, float, float, float]] = []
     for r in found:
@@ -253,9 +258,93 @@ def detect_picture_regions(page, words: list[tuple[float, float, float, float]])
         if _looks_like_table(page, r):
             continue
         r = _trim_captions(r, words)
-        if all(_overlap(r, o) < 0.5 for o in out):
-            out.append(r)
-    return sorted(out, key=lambda r: (r[1], r[0]))
+        r, how = _refine_region(page, r, words, paper)
+        if all(_overlap(r, o) < 0.5 for o, _h in out):
+            out.append((r, how))
+    out.sort(key=lambda t: (t[0][1], t[0][0]))
+    return out
+
+
+MAX_INK_SIDE = 2000          # большие форматы: снимок для поиска рисунков не длиннее 2000 px по стороне
+PALE_DIFF = 12               # второй проход для бледных рисунков (карандаш, светлые окна программ)
+COVER_LUMA = 190             # пиксель темнее этого — не бумага
+COVER_SHARE = 0.6            # больше такой доли страницы — страница не на бумаге, отдельных иллюстраций на ней не ищем
+REFINE_DPI = 150             # уточнение краёв идёт на более крупном снимке, чем поиск
+REFINE_PAD = 0.03            # окно уточнения шире найденной области (доля страницы) — чтобы найти настоящий край
+REFINE_DIFF = 12             # порог отличия от бумаги при уточнении: ниже, чтобы брать светлые края (небо, виньетка)
+EDGE_MIN_COVER = 0.35        # строка/столбец на краю считается частью картинки, если закрашена хотя бы на эту долю от типичной
+TRIM_MIN_FILL = 0.7          # подрезка хвостов только у почти сплошных пятен (фото); у рисунков с выступами — нет
+REFINE_MIN_KEEP = 0.5        # уточнённая область меньше половины найденной — уточнению не верим
+
+
+def _paper_color(rgb):
+    luma = rgb.mean(axis=2)
+    return np.median(rgb[luma >= np.percentile(luma, 95) - 10], axis=0)
+
+
+def _refine_region(page, r, words, paper):
+    """
+    Подгонка краёв под настоящую границу картинки. Грубый поиск на мелком снимке
+    даёт запас в несколько пунктов со всех сторон; здесь область перерисовывается в
+    REFINE_DPI с полями, слова выбрасываются из маски, берётся связное пятно, лежащее
+    в найденной области, и края подрезаются до строк/столбцов, которые действительно
+    закрашены. Возвращает (прямоугольник, «уточнено» или «грубо»).
+    """
+    from scipy import ndimage as ndi
+    W, H = page.rect.width, page.rect.height
+    wx0, wy0 = max(r[0] - REFINE_PAD, 0.0), max(r[1] - REFINE_PAD, 0.0)
+    wx1, wy1 = min(r[2] + REFINE_PAD, 1.0), min(r[3] + REFINE_PAD, 1.0)
+    clip = pymupdf.Rect(page.rect.x0 + wx0 * W, page.rect.y0 + wy0 * H, page.rect.x0 + wx1 * W, page.rect.y0 + wy1 * H)
+    pm = page.get_pixmap(clip=clip, dpi=REFINE_DPI, alpha=False)
+    img = np.frombuffer(pm.samples, dtype=np.uint8).reshape(pm.h, pm.w, 3)
+    h, w = img.shape[:2]
+    sm = ndi.uniform_filter(img.astype(np.float32), size=(3, 3, 1))
+    mask = np.abs(sm - paper).max(axis=2) > REFINE_DIFF
+    for a, b, c, d in words:                                   # текст (подписи) — не часть картинки
+        x0 = int((a - wx0) / (wx1 - wx0) * w) - 2
+        x1 = int((c - wx0) / (wx1 - wx0) * w) + 2
+        y0 = int((b - wy0) / (wy1 - wy0) * h) - 2
+        y1 = int((d - wy0) / (wy1 - wy0) * h) + 2
+        if x1 > 0 and y1 > 0 and x0 < w and y0 < h:
+            mask[max(y0, 0):y1, max(x0, 0):x1] = False
+    k = max(3, int(0.004 * max(h, w)))
+    mask = ndi.binary_closing(mask, structure=np.ones((3, 3)), iterations=k)
+    mask = ndi.binary_fill_holes(mask)
+    mask = ndi.binary_opening(mask, structure=np.ones((3, 3)), iterations=1)
+    # компонента, больше всего лежащая внутри найденной области
+    ix0, iy0 = int((r[0] - wx0) / (wx1 - wx0) * w), int((r[1] - wy0) / (wy1 - wy0) * h)
+    ix1, iy1 = int((r[2] - wx0) / (wx1 - wx0) * w), int((r[3] - wy0) / (wy1 - wy0) * h)
+    labels, n = ndi.label(mask)
+    if n == 0:
+        return r, "грубо"
+    inside = np.bincount(labels[iy0:iy1, ix0:ix1].ravel(), minlength=n + 1)
+    inside[0] = 0
+    best = int(inside.argmax())
+    if inside[best] < 0.3 * (ix1 - ix0) * (iy1 - iy0):
+        return r, "грубо"
+    comp = labels == best
+    ys, xs = np.where(comp)
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    # подрезка хвостов: край считается картинкой, только если строка/столбец закрашены достаточно полно
+    sub = comp[y0:y1, x0:x1]
+    if sub.mean() < TRIM_MIN_FILL:      # рисунок неправильной формы (крыло, ветка, хвост): выступы — тоже рисунок
+        ry, cx = np.arange(sub.shape[0]), np.arange(sub.shape[1])
+        new = (wx0 + x0 / w * (wx1 - wx0), wy0 + y0 / h * (wy1 - wy0),
+               wx0 + x1 / w * (wx1 - wx0), wy0 + y1 / h * (wy1 - wy0))
+        if (new[2] - new[0]) * (new[3] - new[1]) < REFINE_MIN_KEEP * (r[2] - r[0]) * (r[3] - r[1]):
+            return r, "грубо"
+        return new, "уточнено"
+    row, col = sub.mean(axis=1), sub.mean(axis=0)
+    rt, ct = max(np.median(row), 1e-6) * EDGE_MIN_COVER, max(np.median(col), 1e-6) * EDGE_MIN_COVER
+    ry, cx = np.where(row >= rt)[0], np.where(col >= ct)[0]
+    if len(ry) == 0 or len(cx) == 0:
+        return r, "грубо"
+    y0, y1, x0, x1 = y0 + ry.min(), y0 + ry.max() + 1, x0 + cx.min(), x0 + cx.max() + 1
+    new = (wx0 + x0 / w * (wx1 - wx0), wy0 + y0 / h * (wy1 - wy0),
+           wx0 + x1 / w * (wx1 - wx0), wy0 + y1 / h * (wy1 - wy0))
+    if (new[2] - new[0]) * (new[3] - new[1]) < REFINE_MIN_KEEP * (r[2] - r[0]) * (r[3] - r[1]):
+        return r, "грубо"
+    return new, "уточнено"
 
 
 def _trim_captions(r, words):
@@ -318,7 +407,7 @@ def _extract_scan_pictures(page, words, page_no: int, img_dir: Path, start_k: in
     if info:
         big = max(info, key=lambda i: i["width"] * i["height"])
         native = int(min(max(big["width"] / max(page.rect.width, 1) * 72, 72), 400))
-    for k, (fx0, fy0, fx1, fy1) in enumerate(regions, start=start_k):
+    for k, ((fx0, fy0, fx1, fy1), precision) in enumerate(regions, start=start_k):
         r = pymupdf.Rect(page.rect.x0 + fx0 * page.rect.width, page.rect.y0 + fy0 * page.rect.height,
                          page.rect.x0 + fx1 * page.rect.width, page.rect.y0 + fy1 * page.rect.height)
         share = r.get_area() / max(page.rect.width * page.rect.height, 1.0)
@@ -331,7 +420,7 @@ def _extract_scan_pictures(page, words, page_no: int, img_dir: Path, start_k: in
             "page": page_no, "file": f"images/{path.name}",
             "width_px": crop.w, "height_px": crop.h, "color": color,
             "size_class": SIZE_LABELS[_size_class(share)], "page_share": round(share, 3),
-            "bbox": [round(v, 1) for v in r], "how": "вырезано из снимка страницы по виду (границы приблизительные)",
+            "bbox": [round(v, 1) for v in r], "how": "вырезано из снимка страницы по виду", "bbox_precision": precision,
             "bytes": path.stat().st_size,
         })
     return recs
