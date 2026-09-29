@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import tempfile
+import zipfile
 import threading
 import traceback
 from datetime import datetime
@@ -16,6 +19,7 @@ import uvicorn
 from fastapi import FastAPI, UploadFile, File
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 import core
 import ocr
@@ -113,6 +117,8 @@ async def process(file: UploadFile = File(...)):
             result["method"] = "M1"
             result["stats"] = rec["stats"]
             result["review"] = rec.get("review")
+            result["html"] = bool(rec.get("html"))
+            result["images"] = (rec.get("images") or {}).get("count", 0)
             result["next"] = (
                 f"Извлечено {rec['stats']['chars']:,} символов "
                 f"с {rec['stats']['pages']} страниц."
@@ -157,7 +163,7 @@ def _run_ocr(doc_id: str, heavy: bool):
                        "preset_label": rec["pipeline"]["preset_label"],
                        "calibration": rec["pipeline"]["calibration"],
                        "searchable_pdf": rec["pipeline"]["searchable_pdf"],
-                   })
+                   }, images=(rec.get("images") or {}).get("count", 0))
     except Exception as e:
         traceback.print_exc()
         job.update(state="error", msg=f"{type(e).__name__}: {e}")
@@ -219,6 +225,8 @@ def history():
             "tone": info["tone"],
             "extracted": (d / "book.txt").is_file(),
             "ocr": flags["ocr"],
+            "html": (d / "book.html").is_file(),
+            "images": flags["images"],
             "pdf": (d / "book_searchable.pdf").is_file(),
             "needs_review": flags["needs_review"],
             "review_tier": flags["review_tier"],
@@ -232,7 +240,7 @@ def history():
 def _doc_flags(d: Path) -> dict:
     """ocr / review / название из document.json — читается один раз и кешируется по метке файла."""
     empty = {"ocr": False, "needs_review": False, "review_tier": "чисто", "title": None,
-             "conf": None, "conf_kind": None}
+             "images": 0, "conf": None, "conf_kind": None}
     f = d / "document.json"
     try:
         st = f.stat()
@@ -254,6 +262,7 @@ def _doc_flags(d: Path) -> dict:
             "needs_review": bool(review.get("needs_review")),
             "review_tier": review.get("tier") or "чисто",
             "title": (doc.get("bibliographic") or {}).get("title"),
+            "images": (doc.get("images") or {}).get("count", 0),
             "conf": conf,
             "conf_kind": conf_kind if conf is not None else None,
         }
@@ -263,10 +272,28 @@ def _doc_flags(d: Path) -> dict:
     return flags
 
 
+def _download_images(doc_id: str):
+    """Все картинки книги одним архивом; внутри — перечень со страницами (картинки.md)."""
+    d = OUT / doc_id
+    if not (d / "images").is_dir():
+        return JSONResponse({"error": "В этой книге картинок нет"}, status_code=404)
+    tmp = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+    tmp.close()
+    with zipfile.ZipFile(tmp.name, "w") as z:
+        for f in sorted((d / "images").iterdir()):
+            z.write(f, f"картинки/{f.name}", compress_type=zipfile.ZIP_STORED)
+        if (d / "images.md").is_file():
+            z.write(d / "images.md", "картинки/картинки.md", compress_type=zipfile.ZIP_DEFLATED)
+    return FileResponse(tmp.name, filename=f"{doc_id}_картинки.zip", media_type="application/zip",
+                        background=BackgroundTask(os.unlink, tmp.name))
+
+
 @app.get("/download/{doc_id}/{fmt}")
 def download(doc_id: str, fmt: str):
     names = {"txt": "book.txt", "md": "book.md", "json": "document.json", "triage": "triage.json",
-             "pdf": "book_searchable.pdf", "review": "review.md"}
+             "pdf": "book_searchable.pdf", "review": "review.md", "html": "book.html"}
+    if fmt == "images":
+        return _download_images(doc_id)
     if fmt not in names:
         return JSONResponse({"error": "Неизвестный формат"}, status_code=400)
     path = OUT / doc_id / names[fmt]

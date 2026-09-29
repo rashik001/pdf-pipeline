@@ -269,6 +269,8 @@ data/uploads/<doc_id>.pdf        исходник
 data/out/<doc_id>/triage.json    отчёт триажа
 data/out/<doc_id>/book.txt       текст
 data/out/<doc_id>/book.md        Markdown
+data/out/<doc_id>/book.html      книга одной веб-страницей
+data/out/<doc_id>/images/        картинки; перечень — images.json и images.md
 data/out/<doc_id>/document.json  полный паспорт документа
 ```
 

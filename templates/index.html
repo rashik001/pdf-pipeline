@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Конвейер машиночитаемых изданий</title>
-<link rel="stylesheet" href="/static/app.css?v=7">
+<link rel="stylesheet" href="/static/app.css?v=8">
 </head>
 <body>
 
@@ -198,8 +198,9 @@ function ocrBlockHtml(d, j) {
     <div class="btns">
       <a class="btn primary" href="/download/${d.doc_id}/txt">Скачать TXT</a>
       <a class="btn" href="/download/${d.doc_id}/md">Markdown</a>
+      <a class="btn" href="/download/${d.doc_id}/html">HTML</a>
       <a class="btn" href="/download/${d.doc_id}/json">document.json</a>
-      ${pdfBtn}
+      ${pdfBtn}${j.images ? `<a class="btn" href="/download/${d.doc_id}/images">Картинки (${j.images})</a>` : ''}
     </div>${hasPdf ? `<div class="mini" style="margin-top:8px">PDF — оригинальные страницы плюс невидимый текстовый слой:
       открывается программами экранного доступа и ищется как обычный текст.</div>` : ''}${table}
     ${reviewBannerHtml(j.review, d.doc_id)}`;
@@ -244,7 +245,9 @@ function cardHtml(item) {
     btns = `<div class="btns">
       <a class="btn primary" href="/download/${d.doc_id}/txt">Скачать TXT</a>
       <a class="btn" href="/download/${d.doc_id}/md">Markdown</a>
+      ${d.html ? `<a class="btn" href="/download/${d.doc_id}/html">HTML</a>` : ''}
       <a class="btn" href="/download/${d.doc_id}/json">document.json</a>
+      ${d.images ? `<a class="btn" href="/download/${d.doc_id}/images">Картинки (${d.images})</a>` : ''}
     </div>`;
   } else if (d.ocr_started) {
     btns = ocrBlockHtml(d, item.ocrState);
@@ -339,7 +342,7 @@ async function loadHistory() {
           : `<div class="conf-value">${i.conf}%</div><div class="conf-kind">${esc(i.conf_kind || '')}</div>`}</td>
         <td><span class="status-pill ${STATUS_CLASS[tier] || 'status-good'}">${STATUS_LABEL[tier] || 'Отлично'}</span></td>
         <td class="col-files">${i.extracted
-          ? `<a class="btn" href="/download/${i.doc_id}/txt">TXT</a>${i.pdf ? `<a class="btn" href="/download/${i.doc_id}/pdf">PDF</a>` : ''}${i.needs_review ? `<a class="btn" href="/download/${i.doc_id}/review">отчёт</a>` : ''}`
+          ? `<a class="btn" href="/download/${i.doc_id}/txt">TXT</a>${i.html ? `<a class="btn" href="/download/${i.doc_id}/html">HTML</a>` : ''}${i.pdf ? `<a class="btn" href="/download/${i.doc_id}/pdf">PDF</a>` : ''}${i.images ? `<a class="btn" href="/download/${i.doc_id}/images">картинки ${i.images}</a>` : ''}${i.needs_review ? `<a class="btn" href="/download/${i.doc_id}/review">отчёт</a>` : ''}`
           : '<span class="mini">ждёт распознавания</span>'}</td>
       </tr>`;
       }).join('')}
