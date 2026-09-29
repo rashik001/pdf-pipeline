@@ -116,6 +116,7 @@ pdf-pipeline/
         ├── document.json             полный паспорт документа
         ├── book.txt / book.md / book.html
         ├── images/ + images.json + images.md   картинки (images.py)
+        ├── describe.py — описания картинок ИИ (настройки в data/settings.json, без ключа не пишет ничего)
         └── triage.json
 ```
 

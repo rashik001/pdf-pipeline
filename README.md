@@ -271,6 +271,7 @@ data/out/<doc_id>/book.txt       текст
 data/out/<doc_id>/book.md        Markdown
 data/out/<doc_id>/book.html      книга одной веб-страницей
 data/out/<doc_id>/images/        картинки; перечень — images.json и images.md
+data/settings.json                  настройки ИИ для описаний картинок (страница «Настройки», ключ хранится здесь)
 data/out/<doc_id>/document.json  полный паспорт документа
 ```
 

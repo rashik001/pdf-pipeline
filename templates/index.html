@@ -12,7 +12,7 @@
   <div class="wrap">
     <div class="kicker">Государственный Эрмитаж · внутренний инструмент</div>
     <h1>Конвейер машиночитаемых изданий</h1>
-    <div class="sub">Загружаете PDF — дальше программа делает всё сама</div>
+    <div class="sub">Загружаете PDF — дальше программа делает всё сама · <a href="/settings" style="color:inherit">Настройки</a></div>
   </div>
 </header>
 
@@ -342,7 +342,7 @@ async function loadHistory() {
           : `<div class="conf-value">${i.conf}%</div><div class="conf-kind">${esc(i.conf_kind || '')}</div>`}</td>
         <td><span class="status-pill ${STATUS_CLASS[tier] || 'status-good'}">${STATUS_LABEL[tier] || 'Отлично'}</span></td>
         <td class="col-files">${i.extracted
-          ? `<a class="btn" href="/download/${i.doc_id}/txt">TXT</a>${i.html ? `<a class="btn" href="/download/${i.doc_id}/html">HTML</a>` : ''}${i.pdf ? `<a class="btn" href="/download/${i.doc_id}/pdf">PDF</a>` : ''}${i.images ? `<a class="btn" href="/download/${i.doc_id}/images">картинки ${i.images}</a>` : ''}${i.needs_review ? `<a class="btn" href="/download/${i.doc_id}/review">отчёт</a>` : ''}`
+          ? `<a class="btn" href="/download/${i.doc_id}/txt">TXT</a>${i.html ? `<a class="btn" href="/download/${i.doc_id}/html">HTML</a>` : ''}${i.pdf ? `<a class="btn" href="/download/${i.doc_id}/pdf">PDF</a>` : ''}${i.images ? `<a class="btn" href="/download/${i.doc_id}/images">картинки ${i.images}</a>` : ''}${i.images ? `<a class="btn" href="#" onclick="describeDoc('${i.doc_id}', this); return false;">описать</a>` : ''}${i.needs_review ? `<a class="btn" href="/download/${i.doc_id}/review">отчёт</a>` : ''}`
           : '<span class="mini">ждёт распознавания</span>'}</td>
       </tr>`;
       }).join('')}
@@ -355,6 +355,18 @@ async function loadHistory() {
 
 loadHistory();
 checkOcrReady();
+
+async function describeDoc(id, el) {
+  const r = await fetch('/api/describe/' + id, {method: 'POST'});
+  if (!r.ok) { alert((await r.json()).error || 'Не удалось'); return; }
+  const tick = async () => {
+    const j = await (await fetch('/api/describe/' + id)).json();
+    if (j.state === 'running') { el.textContent = 'описываю ' + j.done + '/' + j.total; setTimeout(tick, 2000); }
+    else if (j.state === 'done') { const x = j.result; el.textContent = 'описано ' + (x.described || 0) + (x.fatal ? ' · ' + x.fatal : ''); }
+    else { el.textContent = 'ошибка: ' + (j.error || ''); }
+  };
+  tick();
+}
 </script>
 
 </body>

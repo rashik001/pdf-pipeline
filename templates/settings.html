@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Настройки — Конвейер машиночитаемых изданий</title>
+<link rel="stylesheet" href="/static/app.css?v=8">
+<style>
+  label { display: block; margin: 16px 0 4px; font-weight: 600; }
+  input, textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font: inherit; background: #fff; }
+  textarea { min-height: 120px; }
+  .hint { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 20px; }
+  .status { margin-top: 14px; padding: 10px 12px; border-radius: 6px; display: none; }
+  .status.ok { display: block; background: var(--green-soft); }
+  .status.bad { display: block; background: var(--ochre-soft); }
+  .presets button { margin-right: 6px; }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="kicker">Государственный Эрмитаж · внутренний инструмент</div>
+  <h1>Настройки</h1>
+  <div class="sub"><a href="/" style="color:inherit">← к загрузке изданий</a></div>
+</div></header>
+<main class="wrap">
+  <h2>Описания картинок для незрячих читателей</h2>
+  <p>Подключите любой ИИ с интерфейсом, совместимым с OpenAI (<code>/chat/completions</code> с картинками).
+     Пока адрес и модель не заданы, описания не пишутся вообще — в перечне картинок просто не будет этого раздела.</p>
+  <p class="hint"><b>Важно.</b> Каждая картинка книги отправляется на указанный ниже адрес. Для облачного сервиса это
+     передача содержимого книги третьей стороне и, как правило, платная услуга — сверьтесь с правилами музея.
+     Локальная модель (например Ollama на этом же компьютере) ничего наружу не отправляет.
+     Описания пишет ИИ и они могут быть неверны: в файле они помечены как непроверенные.</p>
+
+  <div class="presets" style="margin-top:14px">Шаблоны:
+    <button class="btn" type="button" data-u="http://localhost:11434/v1">Ollama (локально)</button>
+    <button class="btn" type="button" data-u="https://api.openai.com/v1">OpenAI</button>
+    <button class="btn" type="button" data-u="https://openrouter.ai/api/v1">OpenRouter</button>
+  </div>
+
+  <label for="base_url">Адрес API</label>
+  <input id="base_url" placeholder="https://.../v1">
+  <label for="model">Модель</label>
+  <input id="model" placeholder="название модели, которая умеет смотреть картинки">
+  <label for="api_key">Ключ API</label>
+  <input id="api_key" type="password" autocomplete="off" placeholder="">
+  <div class="hint" id="keyhint">Хранится только в файле data/settings.json на этом компьютере. Для локальных серверов ключ не нужен.</div>
+  <label for="prompt">Что просить у ИИ</label>
+  <textarea id="prompt"></textarea>
+  <label for="max_images">Не больше картинок на одну книгу</label>
+  <input id="max_images" type="number" min="1" max="1000">
+  <div class="hint">Защита от неожиданного счёта: остальные картинки останутся без описания, это будет написано в файле.</div>
+
+  <div class="row">
+    <button class="btn" id="save" type="button">Сохранить</button>
+    <button class="btn" id="test" type="button">Проверить подключение</button>
+    <button class="btn" id="clear" type="button">Стереть ключ</button>
+  </div>
+  <div class="status" id="status"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const F = ['base_url','model','prompt','max_images'];
+function show(msg, ok) { const s = $('status'); s.textContent = msg; s.className = 'status ' + (ok ? 'ok' : 'bad'); }
+async function load() {
+  const s = await (await fetch('/api/settings')).json();
+  F.forEach(k => $(k).value = s[k] ?? '');
+  $('api_key').placeholder = s.has_key ? 'ключ задан (оставьте пустым, чтобы не менять)' : 'ключ не задан';
+}
+async function save(extra) {
+  const body = {}; F.forEach(k => body[k] = $(k).value);
+  if ($('api_key').value) body.api_key = $('api_key').value;
+  Object.assign(body, extra || {});
+  const r = await fetch('/api/settings', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  $('api_key').value = ''; await load(); return r.ok;
+}
+$('save').onclick = async () => show(await save() ? 'Сохранено.' : 'Не удалось сохранить.', true);
+$('clear').onclick = async () => { await save({clear_key: true}); show('Ключ стёрт.', true); };
+$('test').onclick = async () => {
+  await save(); show('Проверяю…', true);
+  const r = await (await fetch('/api/settings/test', {method: 'POST'})).json();
+  show(r.ok ? 'Подключение работает. Ответ модели на тестовую картинку (красная): «' + r.answer + '»' : 'Не работает: ' + r.error, r.ok);
+};
+document.querySelectorAll('[data-u]').forEach(b => b.onclick = () => { $('base_url').value = b.dataset.u; });
+load();
+</script>
+</body>
+</html>

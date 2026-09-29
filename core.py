@@ -1339,9 +1339,18 @@ def add_book_extras(path: Path, out_dir: Path, tri: dict, record: dict, pages: l
     except Exception as e:
         record["html"] = False
         record["html_error"] = f"{type(e).__name__}: {e}"
-    rec = images.extract_images(path, out_dir, tri)
+    layer = out_dir / "book_searchable.pdf"
+    rec = images.extract_images(path, out_dir, tri, layer if layer.exists() else None)
     record["images"] = {"count": rec["count"], "scan_pages": len(rec["scan_pages_skipped"]),
                         "problems": len(rec["problems"])}
+    if rec["items"]:
+        try:
+            import describe
+            rec["describe"] = describe.describe_items(out_dir, rec)
+            images.write_record(out_dir, rec)
+            record["images"]["described"] = rec["describe"].get("described", 0)
+        except Exception as e:
+            record["images"]["describe_error"] = f"{type(e).__name__}: {e}"
 
 
 def extract_text(path: Path, out_dir: Path, tri: dict, verify_layer: bool = True) -> dict:
