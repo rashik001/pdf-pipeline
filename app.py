@@ -16,12 +16,14 @@ from datetime import datetime
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, UploadFile, File
+from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 import core
+import describe
+import images
 import ocr
 
 BASE = Path(__file__).parent
@@ -192,6 +194,60 @@ HISTORY_LIMIT = 40
 # весит под мегабайт. Разбирать их все каждый раз незачем: помню ответ по метке
 # времени файла, и перечитываю только изменившиеся.
 _DOC_FLAGS: dict[str, tuple[float, int, dict]] = {}
+
+
+@app.get("/settings", response_class=HTMLResponse)
+def settings_page():
+    return (BASE / "templates" / "settings.html").read_text(encoding="utf-8")
+
+
+@app.get("/api/settings")
+def get_settings():
+    return describe.public_settings()
+
+
+@app.post("/api/settings")
+async def put_settings(request: Request):
+    describe.save_settings(await request.json())
+    return describe.public_settings()
+
+
+@app.post("/api/settings/test")
+def test_settings():
+    return describe.test_connection()
+
+
+DESC_JOBS: dict[str, dict] = {}
+
+
+def _run_describe(doc_id: str):
+    d = OUT / doc_id
+    job = DESC_JOBS[doc_id]
+    try:
+        rec = json.loads((d / "images.json").read_text(encoding="utf-8"))
+        rec["describe"] = describe.describe_items(d, rec, progress=lambda n, t: job.update(done=n, total=t))
+        images.write_record(d, rec)
+        job.update(state="done", result=rec["describe"])
+    except Exception as e:
+        job.update(state="error", error=f"{type(e).__name__}: {e}")
+
+
+@app.post("/api/describe/{doc_id}")
+def start_describe(doc_id: str):
+    if not (OUT / doc_id / "images.json").is_file():
+        return JSONResponse({"error": "У этой книги нет перечня картинок"}, status_code=404)
+    if not describe.is_configured():
+        return JSONResponse({"error": "ИИ не подключён: откройте «Настройки»"}, status_code=400)
+    if DESC_JOBS.get(doc_id, {}).get("state") == "running":
+        return DESC_JOBS[doc_id]
+    DESC_JOBS[doc_id] = {"state": "running", "done": 0, "total": 0}
+    threading.Thread(target=_run_describe, args=(doc_id,), daemon=True).start()
+    return DESC_JOBS[doc_id]
+
+
+@app.get("/api/describe/{doc_id}")
+def describe_status(doc_id: str):
+    return DESC_JOBS.get(doc_id, {"state": "idle"})
 
 
 @app.get("/api/history")
