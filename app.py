@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -32,6 +33,24 @@ OUT = BASE / "data" / "out"
 for d in (UPLOADS, OUT):
     d.mkdir(parents=True, exist_ok=True)
 
+
+
+def _code_stamp() -> str:
+    """Отпечаток кода сервера: имена, размеры и время правки всех .py рядом с app.py."""
+    h = hashlib.sha1()
+    for f in sorted(BASE.glob("*.py")):
+        st = f.stat()
+        h.update(f"{f.name}:{st.st_size}:{st.st_mtime_ns};".encode())
+    return h.hexdigest()
+
+
+# Страницы (templates, static) читаются с диска при каждом заходе, а код сервера —
+# один раз при запуске. Если программу обновили и не перезапустили, новая страница
+# зовёт адреса, которых старый сервер не знает: HTML выдаёт «Неизвестный формат»,
+# настройки — «Not Found», кнопки картинок нет. Так и случилось у пользователя.
+# Запоминаю отпечаток кода при старте; страница сверяет его через /api/health.
+CODE_STAMP = _code_stamp()
+
 app = FastAPI(title="Конвейер машиночитаемых изданий")
 app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
 
@@ -58,6 +77,12 @@ VERDICTS = {
                     "next": "Текстовых страниц нет — обложки, форзацы и иллюстрации. Распознавать нечего."},
     "ERROR": {"label": "Ошибка", "tone": "hard", "next": "Файл обработать не удалось."},
 }
+
+
+@app.get("/api/health")
+def health():
+    # stale — код на диске уже не тот, что работает в памяти: сервер надо перезапустить
+    return {"ok": True, "stale": _code_stamp() != CODE_STAMP}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -283,6 +308,7 @@ def history():
             "ocr": flags["ocr"],
             "html": (d / "book.html").is_file(),
             "images": flags["images"],
+            "images_checked": flags.get("images_checked", False),
             "pdf": (d / "book_searchable.pdf").is_file(),
             "needs_review": flags["needs_review"],
             "review_tier": flags["review_tier"],
@@ -302,8 +328,13 @@ def _doc_flags(d: Path) -> dict:
         st = f.stat()
     except OSError:
         return empty
+    # перечень картинок images.json может переписываться отдельно от document.json
+    # (повторное извлечение), и тогда счётчик в document.json устаревает: в списке
+    # висела кнопка «картинки 9», а архив отвечал «картинок нет». Верю перечню.
+    img = d / "images.json"
+    img_mtime = img.stat().st_mtime if img.is_file() else None
     cached = _DOC_FLAGS.get(d.name)
-    if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+    if cached and cached[0] == (st.st_mtime, img_mtime) and cached[1] == st.st_size:
         return cached[2]
     try:
         doc = json.loads(f.read_text(encoding="utf-8"))
@@ -319,12 +350,15 @@ def _doc_flags(d: Path) -> dict:
             "review_tier": review.get("tier") or "чисто",
             "title": (doc.get("bibliographic") or {}).get("title"),
             "images": (doc.get("images") or {}).get("count", 0),
+            "images_checked": img_mtime is not None,
             "conf": conf,
             "conf_kind": conf_kind if conf is not None else None,
         }
+        if img_mtime is not None:
+            flags["images"] = json.loads(img.read_text(encoding="utf-8")).get("count", 0)
     except Exception:
         flags = empty
-    _DOC_FLAGS[d.name] = (st.st_mtime, st.st_size, flags)
+    _DOC_FLAGS[d.name] = ((st.st_mtime, img_mtime), st.st_size, flags)
     return flags
 
 

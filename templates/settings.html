@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Настройки — Конвейер машиночитаемых изданий</title>
-<link rel="stylesheet" href="/static/app.css?v=8">
+<link rel="stylesheet" href="/static/app.css?v=9">
 <style>
   label { display: block; margin: 16px 0 4px; font-weight: 600; }
   input, textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font: inherit; background: #fff; }
@@ -84,5 +84,6 @@ $('test').onclick = async () => {
 document.querySelectorAll('[data-u]').forEach(b => b.onclick = () => { $('base_url').value = b.dataset.u; });
 load();
 </script>
+<script src="/static/health.js"></script>
 </body>
 </html>

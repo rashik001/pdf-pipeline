@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Конвейер машиночитаемых изданий</title>
-<link rel="stylesheet" href="/static/app.css?v=8">
+<link rel="stylesheet" href="/static/app.css?v=9">
 </head>
 <body>
 
@@ -200,7 +200,7 @@ function ocrBlockHtml(d, j) {
       <a class="btn" href="/download/${d.doc_id}/md">Markdown</a>
       <a class="btn" href="/download/${d.doc_id}/html">HTML</a>
       <a class="btn" href="/download/${d.doc_id}/json">document.json</a>
-      ${pdfBtn}${j.images ? `<a class="btn" href="/download/${d.doc_id}/images">Картинки (${j.images})</a>` : ''}
+      ${pdfBtn}${j.images ? `<a class="btn" href="/download/${d.doc_id}/images">Картинки (${j.images})</a>` : (j.images === 0 ? `<span class="btn off" title="Иллюстраций в книге не найдено">Картинок не найдено</span>` : '')}
     </div>${hasPdf ? `<div class="mini" style="margin-top:8px">PDF — оригинальные страницы плюс невидимый текстовый слой:
       открывается программами экранного доступа и ищется как обычный текст.</div>` : ''}${table}
     ${reviewBannerHtml(j.review, d.doc_id)}`;
@@ -247,7 +247,7 @@ function cardHtml(item) {
       <a class="btn" href="/download/${d.doc_id}/md">Markdown</a>
       ${d.html ? `<a class="btn" href="/download/${d.doc_id}/html">HTML</a>` : ''}
       <a class="btn" href="/download/${d.doc_id}/json">document.json</a>
-      ${d.images ? `<a class="btn" href="/download/${d.doc_id}/images">Картинки (${d.images})</a>` : ''}
+      ${d.images ? `<a class="btn" href="/download/${d.doc_id}/images">Картинки (${d.images})</a>` : (d.images === 0 ? `<span class="btn off" title="Иллюстраций в книге не найдено">Картинок не найдено</span>` : '')}
     </div>`;
   } else if (d.ocr_started) {
     btns = ocrBlockHtml(d, item.ocrState);
@@ -342,7 +342,7 @@ async function loadHistory() {
           : `<div class="conf-value">${i.conf}%</div><div class="conf-kind">${esc(i.conf_kind || '')}</div>`}</td>
         <td><span class="status-pill ${STATUS_CLASS[tier] || 'status-good'}">${STATUS_LABEL[tier] || 'Отлично'}</span></td>
         <td class="col-files">${i.extracted
-          ? `<a class="btn" href="/download/${i.doc_id}/txt">TXT</a>${i.html ? `<a class="btn" href="/download/${i.doc_id}/html">HTML</a>` : ''}${i.pdf ? `<a class="btn" href="/download/${i.doc_id}/pdf">PDF</a>` : ''}${i.images ? `<a class="btn" href="/download/${i.doc_id}/images">картинки ${i.images}</a>` : ''}${i.images ? `<a class="btn" href="#" onclick="describeDoc('${i.doc_id}', this); return false;">описать</a>` : ''}${i.needs_review ? `<a class="btn" href="/download/${i.doc_id}/review">отчёт</a>` : ''}`
+          ? `<a class="btn" href="/download/${i.doc_id}/txt">TXT</a>${i.html ? `<a class="btn" href="/download/${i.doc_id}/html">HTML</a>` : ''}${i.pdf ? `<a class="btn" href="/download/${i.doc_id}/pdf">PDF</a>` : ''}${i.images ? `<a class="btn" href="/download/${i.doc_id}/images">картинки ${i.images}</a>` : (i.images_checked ? `<span class="btn off" title="Иллюстраций в книге не найдено">картинок нет</span>` : '')}${i.images ? `<a class="btn" href="#" onclick="describeDoc('${i.doc_id}', this); return false;">описать</a>` : ''}${i.needs_review ? `<a class="btn" href="/download/${i.doc_id}/review">отчёт</a>` : ''}`
           : '<span class="mini">ждёт распознавания</span>'}</td>
       </tr>`;
       }).join('')}
@@ -369,5 +369,6 @@ async function describeDoc(id, el) {
 }
 </script>
 
+<script src="/static/health.js"></script>
 </body>
 </html>
