@@ -187,3 +187,13 @@ tr:last-child td { border-bottom: none; }
 .mini { color: var(--muted); font-size: 12.5px; }
 .card .mini { margin-top: 12px; }
 footer { color: var(--muted); font-size: 12.5px; padding: 0 0 40px; }
+
+/* старая копия сервера: предупреждение во всю ширину над шапкой */
+.stale-banner {
+  background: #F6DED9; color: #7A2C21; border-bottom: 1px solid #9A3B2E;
+  padding: 12px 16px; font-size: 15px; line-height: 1.45; text-align: center;
+}
+
+/* кнопка без действия: картинок в книге не нашлось */
+.btn.off { border-color: var(--line); color: #8A8A80; cursor: default; }
+.btn.off:hover { background: #fff; }
