@@ -8,3 +8,5 @@ data/out/*/
 data/registry.csv
 data/registry.json
 data/review_queue.md
+data/bench/
+data/settings.json
