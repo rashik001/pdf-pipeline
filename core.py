@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+import subprocess
 from collections import Counter
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
@@ -597,7 +599,55 @@ def classify_pages(doc) -> list[dict]:
     for i in (0, doc.page_count - 1):
         if 0 <= i < len(roles) and roles[i]["role"] == "image":
             roles[i]["role"] = "cover"
+
+    # На скане «иллюстрацией» по пикселям выходит и текстовая страница на цветной
+    # бумаге или с цветной картинкой над текстом: титул, выходные данные, оглавление,
+    # английское резюме в художественном альбоме. Пропустить её — потерять текст
+    # целиком. Поэтому такие страницы быстро читаем Tesseract и смотрим, есть ли там
+    # связный текст: это проверка фактом, а не догадка по доле белого. Только для
+    # сканов: у текстового PDF слово остаётся за его собственным слоем.
+    with_layer = sum(1 for r in roles if r["chars"] >= MIN_CHARS_PER_PAGE)
+    if with_layer * 2 <= len(roles):
+        for r in roles:
+            if r["role"] == "image":
+                words = probe_text_words(doc[r["page"] - 1])
+                if words is not None:
+                    r["probe_words"] = words
+                    if words >= PROBE_MIN_WORDS:
+                        r["role"] = "text"
     return roles
+
+
+PROBE_DPI = 150          # для «есть ли здесь текст» хватает; 300 не нужно
+PROBE_MIN_WORDS = 15     # на иллюстрациях без текста в корпусе — 0, на титулах — от 19
+PROBE_MIN_CONF = 80
+
+
+def probe_text_words(page) -> int | None:
+    """Сколько слов (от трёх букв) Tesseract уверенно читает на странице.
+    None — проверить нечем (нет Tesseract или он упал); тогда роль не меняем."""
+    if not shutil.which("tesseract"):
+        return None
+    png = page.get_pixmap(dpi=PROBE_DPI, colorspace=pymupdf.csGRAY).tobytes("png")
+    try:
+        out = subprocess.run(["tesseract", "stdin", "stdout", "-l", "rus+eng", "--psm", "3", "tsv"],
+                             input=png, capture_output=True, timeout=120)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if out.returncode != 0:
+        return None
+    words = 0
+    for line in out.stdout.decode("utf-8", "replace").splitlines()[1:]:
+        parts = line.split("\t")
+        if len(parts) < 12 or not parts[11].strip():
+            continue
+        try:
+            conf = float(parts[10])
+        except ValueError:
+            continue
+        if conf >= PROBE_MIN_CONF and len(re.sub(r"[^A-Za-zА-Яа-яЁё]", "", parts[11])) >= 3:
+            words += 1
+    return words
 
 
 # --- детекторы трудных мест на странице -----------------------------------

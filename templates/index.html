@@ -280,7 +280,8 @@ function cardHtml(item) {
 }
 
 function renderQueue() {
-  result.innerHTML = queue.map(cardHtml).join('');
+  // свежая загрузка — сверху, как и в списке обработанных файлов
+  result.innerHTML = queue.slice().reverse().map(cardHtml).join('');
   if (queue.length > 1) {
     const done = queue.filter(i => i.status === 'готово' || i.status === 'ошибка').length;
     qstatus.textContent = `Обработано ${done} из ${queue.length}`;
