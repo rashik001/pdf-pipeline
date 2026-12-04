@@ -10,3 +10,7 @@ data/registry.json
 data/review_queue.md
 data/bench/
 data/settings.json
+data/site/
+data/index.sqlite
+data/index_eval.sqlite
+data/models/

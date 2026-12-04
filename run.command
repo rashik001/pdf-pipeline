@@ -56,7 +56,7 @@ source .venv/bin/activate
 
 # проверяю не наличие папки, а то, что библиотеки реально стоят —
 # папка .venv могла создаться, а установка прерваться на середине
-python -c "import fastapi, uvicorn, pymupdf" 2>/dev/null
+python -c "import fastapi, uvicorn, pymupdf, pymupdf4llm, mcp" 2>/dev/null
 if [ $? -ne 0 ]; then
   echo ""
   echo "  Ставлю недостающие библиотеки, это пара минут."
