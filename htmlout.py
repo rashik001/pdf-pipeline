@@ -37,11 +37,16 @@ th,td { border:1px solid var(--line); padding:.35em .7em; vertical-align:top; }
 """
 
 
-def markdown_to_html(md: str, title: str = "") -> str:
+def markdown_to_body(md: str) -> str:
     """
+    Только тело страницы, без <html>/<head>: общее для book.html и для раздела
+    сайта «для машин» (webout.py).
+
     Весь текст экранируется до разметки: в PDF может лежать что угодно, в том
     числе <script>, и HTML-файл нельзя превращать в исполняемый.
     Остаются только две наши конструкции — отметка страницы и перенос строки.
+    Ссылки из текста книги остаются только http(s) и mailto: адрес вида
+    javascript: из PDF не должен стать кликабельным.
     """
     md = _PAGE_MARK.sub(lambda m: f"\n\n{_PAGE_TOKEN.format(m.group(1))}\n\n", md)
     md = _ANY_COMMENT.sub("", md)
@@ -54,7 +59,12 @@ def markdown_to_html(md: str, title: str = "") -> str:
     body = body.replace(_BR_TOKEN, "<br>")
     # отметка страницы, попавшая в <p>…</p>, должна стоять отдельно
     body = re.sub(r'<p>(<span class="page"[^>]*>[^<]*</span>)</p>', r"\1", body)
+    body = re.sub(r'href="(?!https?:|mailto:|#)[^"]*"', 'href="#"', body, flags=re.IGNORECASE)
+    return body
 
+
+def markdown_to_html(md: str, title: str = "") -> str:
+    body = markdown_to_body(md)
     safe_title = html.escape(title or "Книга", quote=True)
     return (f'<!DOCTYPE html>\n<html lang="ru"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1">'
