@@ -26,6 +26,7 @@ import core
 import describe
 import images
 import ocr
+import search
 
 BASE = Path(__file__).parent
 UPLOADS = BASE / "data" / "uploads"
@@ -376,6 +377,56 @@ def _download_images(doc_id: str):
             z.write(d / "images.md", "картинки/картинки.md", compress_type=zipfile.ZIP_DEFLATED)
     return FileResponse(tmp.name, filename=f"{doc_id}_картинки.zip", media_type="application/zip",
                         background=BackgroundTask(os.unlink, tmp.name))
+
+
+# --- поиск по всем документам: страница для людей и API для программ и ИИ ---
+
+_DOC_ID = __import__("re").compile(r"[0-9a-f]{16}")
+
+
+@app.get("/search", response_class=HTMLResponse)
+def search_page():
+    return (BASE / "templates" / "search.html").read_text(encoding="utf-8")
+
+
+@app.get("/api/search")
+def api_search(q: str = "", mode: str = "smart", limit: int = 20):
+    """
+    Индекс обновляется здесь же, перед поиском: проверка «что изменилось» —
+    это сравнение времени правки файлов, на неизменном корпусе она мгновенна.
+    Новая книга векторизуется при первом поиске после её обработки.
+    """
+    if mode not in ("smart", "words", "meaning"):
+        mode = "smart"
+    search.update_index()
+    r = search.search(q, max(1, min(limit, 50)), mode)
+    for x in r["results"]:
+        x["local_pdf"] = f"/file/{x['doc_id']}#page={x['page']}"
+    return r
+
+
+@app.get("/api/page/{doc_id}/{page}")
+def api_page(doc_id: str, page: int):
+    r = search.get_page(doc_id, page)
+    return r if r else JSONResponse({"error": "Нет такой страницы"}, status_code=404)
+
+
+@app.get("/api/index")
+def api_index():
+    docs = search.list_documents()
+    emb = search.embedder()
+    return {"documents": len(docs), "smart": emb.available, "model": emb.name if emb.available else None,
+            "note": emb.error}
+
+
+@app.get("/file/{doc_id}")
+def original_pdf(doc_id: str):
+    """Исходный PDF — открывается в браузере сразу на нужной странице (#page=N)."""
+    path = UPLOADS / f"{doc_id}.pdf"
+    if not _DOC_ID.fullmatch(doc_id) or not path.is_file():
+        return JSONResponse({"error": "Файл не найден"}, status_code=404)
+    return FileResponse(path, media_type="application/pdf",
+                        headers={"Content-Disposition": f'inline; filename="{doc_id}.pdf"'})
 
 
 @app.get("/download/{doc_id}/{fmt}")

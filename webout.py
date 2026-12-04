@@ -22,7 +22,7 @@
 sources.csv — откуда взят каждый PDF, по строке на файл:
 
     файл;оригинал;страница_издания
-    Веера.pdf;https://…/vera.pdf;https://…/publications/vera
+    Каталог.pdf;https://example.org/files/catalog.pdf;https://example.org/books/catalog
 
 «файл» — имя PDF или doc_id. Разделитель — точка с запятой или запятая.
 Найденный адрес записывается в document.json (source.source_url,
@@ -37,6 +37,7 @@ import argparse
 import csv
 import html
 import json
+import os
 import re
 import shutil
 import sys
@@ -49,7 +50,10 @@ BASE = Path(__file__).parent
 OUT = BASE / "data" / "out"
 SITE = BASE / "data" / "site"
 
-PUBLISHER = "Государственный Эрмитаж"
+# Издатель для подписи и разметки: --publisher, переменная окружения или
+# rights.holder из document.json. Не указан — подпись обходится без него.
+PUBLISHER = os.environ.get("PDF_PIPELINE_PUBLISHER") or os.environ.get("PDF_PIPELINE_RIGHTS_HOLDER") or ""
+SITE_TITLE = "Документы в машиночитаемом виде"
 
 # Кому явно разрешено. Строка «User-agent: *» и так пускает всех, но список
 # нужен, когда этот файл вливают в общий robots.txt сайта, где кого-то из них
@@ -71,7 +75,7 @@ _CSS = """
 body { margin:0; background:var(--bg); color:var(--fg); font:18px/1.65 Georgia,"Times New Roman",serif; }
 main { max-width:44rem; margin:0 auto; padding:2rem 1.2rem 4rem; }
 h1 { font-size:1.4rem; line-height:1.3; }
-.src { color:var(--dim); font:14px/1.5 system-ui,sans-serif; border-left:3px solid var(--line); padding-left:.8em; }
+.src { overflow-wrap:anywhere; color:var(--dim); font:14px/1.5 system-ui,sans-serif; border-left:3px solid var(--line); padding-left:.8em; }
 .nav { font:14px/1.5 system-ui,sans-serif; display:flex; justify-content:space-between; margin:2rem 0 1rem; }
 table { border-collapse:collapse; display:block; overflow-x:auto; font-size:.9em; }
 th,td { border:1px solid var(--line); padding:.3em .6em; vertical-align:top; }
@@ -117,7 +121,7 @@ def book_info(doc: dict, sources: dict[str, dict]) -> dict:
         "author": bib.get("author"),
         "year": bib.get("year"),
         "isbn": bib.get("isbn"),
-        "publisher": (doc.get("rights") or {}).get("holder") or PUBLISHER,
+        "publisher": PUBLISHER or (doc.get("rights") or {}).get("holder") or None,
         "source_url": found.get("source_url") or src.get("source_url"),
         "landing_url": found.get("landing_url") or src.get("landing_url"),
         "ocr": bool(pipe.get("ocr")),
@@ -192,8 +196,9 @@ def _jsonld(obj: dict) -> str:
 
 def book_jsonld(info: dict, url: str) -> dict:
     book = {"@type": "Book", "name": info["title"], "url": url, "inLanguage": info["lang"],
-            "publisher": {"@type": "Organization", "name": info["publisher"]},
             "numberOfPages": info["page_total"]}
+    if info["publisher"]:
+        book["publisher"] = {"@type": "Organization", "name": info["publisher"]}
     if info["author"]:
         book["author"] = {"@type": "Person", "name": info["author"]}
     if info["year"]:
@@ -242,8 +247,8 @@ MARK_EVERY = 700
 def _short_mark(info: dict, page: int) -> str:
     orig = original_url(info, page)
     tail = f" Оригинал: {_a(orig, orig)}" if orig else ""
-    return (f'<p class="src">— «{html.escape(info["title"])}», {html.escape(info["publisher"])}, '
-            f"с. {page}.{tail}</p>")
+    who = ", ".join(html.escape(x) for x in [f"«{info['title']}»", info["publisher"]] if x)
+    return f'<p class="src">— {who}, с. {page}.{tail}</p>'
 
 
 def body_with_marks(info: dict, text: str, page: int) -> str:
@@ -271,7 +276,7 @@ def page_html(info: dict, i: int, book_url: str) -> str:
     p = info["pages"][i]
     n = p["page"]
     url = f"{book_url}p{n}.html"
-    title = f"{info['title']} — страница {n} | {info['publisher']}"
+    title = f"{info['title']} — страница {n}" + (f" | {info['publisher']}" if info["publisher"] else "")
     extra = citation_meta(info, n)
     orig = original_url(info, n)
     if orig and info["source_url"]:
@@ -305,7 +310,7 @@ def page_html(info: dict, i: int, book_url: str) -> str:
 
 
 def book_index_html(info: dict, book_url: str) -> str:
-    title = f"{info['title']} | {info['publisher']}"
+    title = info["title"] + (f" | {info['publisher']}" if info["publisher"] else "")
     extra = citation_meta(info, None) + _jsonld({"@context": "https://schema.org", **book_jsonld(info, book_url)})
     first = info["pages"][0]["text"] if info["pages"] else ""
     parts = [head(title, info["lang"], book_url, snippet(first), extra),
@@ -389,8 +394,8 @@ def write_root(out: Path, base_url: str, books: list[dict], urls: list[tuple[str
     # llms.txt — по предложению llmstxt.org. Читают его пока в основном агенты и
     # инструменты разработчиков, а не поисковые краулеры (см. КАК_ИИ_ЧИТАЕТ_САЙТ.md),
     # но стоит он одну страницу текста.
-    llms = [f"# {PUBLISHER} — издания в машиночитаемом виде", "",
-            "> Тексты каталогов и монографий, извлечённые из PDF-изданий музея. У каждой страницы "
+    llms = [f"# {SITE_TITLE}" + (f" — {PUBLISHER}" if PUBLISHER else ""), "",
+            "> Тексты, извлечённые из PDF-документов. У каждой страницы "
             "свой адрес и подпись с источником; при цитировании указывайте издание и страницу, "
             "ссылка на оригинал PDF есть в каждой странице.", "", "## Издания", ""]
     for b in books:
@@ -403,11 +408,11 @@ def write_root(out: Path, base_url: str, books: list[dict], urls: list[tuple[str
     rows = "".join(f'<li><a href="{b["id"]}/">{html.escape(b["title"])}</a>'
                    f'{" — " + html.escape(b["author"]) if b["author"] else ""}</li>' for b in books)
     (out / "index.html").write_text(
-        head(f"Издания в машиночитаемом виде | {PUBLISHER}", "ru", base_url,
-             "Тексты PDF-изданий музея постранично, с источником на каждой странице.")
-        + f"<h1>Издания в машиночитаемом виде</h1><p class=\"src\">{PUBLISHER}. "
-          "Каждая страница издания — отдельный адрес с подписью и ссылкой на оригинал. "
-          f'Список для ИИ-агентов: <a href="llms.txt">llms.txt</a>.</p><ul>{rows}</ul></main></body></html>\n',
+        head(SITE_TITLE + (f" | {PUBLISHER}" if PUBLISHER else ""), "ru", base_url,
+             "Тексты PDF-документов постранично, с источником на каждой странице.")
+        + f"<h1>{SITE_TITLE}</h1><p class=\"src\">" + (f"{html.escape(PUBLISHER)}. " if PUBLISHER else "")
+        + "Каждая страница документа — отдельный адрес с подписью и ссылкой на оригинал. "
+        + f'Список для ИИ-агентов: <a href="llms.txt">llms.txt</a>.</p><ul>{rows}</ul></main></body></html>\n',
         encoding="utf-8")
 
     sm = ['<?xml version="1.0" encoding="UTF-8"?>',
@@ -432,7 +437,10 @@ def main() -> int:
     ap.add_argument("--base-url", required=True, help="адрес, по которому раздел будет лежать на сайте")
     ap.add_argument("--sources", type=Path, help="CSV: файл;оригинал;страница_издания")
     ap.add_argument("--out", type=Path, default=SITE, help=f"куда собрать (по умолчанию {SITE})")
+    ap.add_argument("--publisher", help="издатель/правообладатель для подписи на каждой странице")
     a = ap.parse_args()
+    if a.publisher:
+        globals()["PUBLISHER"] = a.publisher
     if a.sources and not a.sources.is_file():
         print(f"Нет файла {a.sources}", file=sys.stderr)
         return 1

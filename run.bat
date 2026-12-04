@@ -54,7 +54,7 @@ call .venv\Scripts\activate.bat
 
 REM проверяю не наличие папки, а то, что библиотеки реально стоят -
 REM папка .venv могла создаться, а установка прерваться на середине
-python -c "import fastapi, uvicorn, pymupdf" 2>nul
+python -c "import fastapi, uvicorn, pymupdf, pymupdf4llm, mcp" 2>nul
 if errorlevel 1 (
     echo.
     echo  Ставлю недостающие библиотеки, это пара минут.

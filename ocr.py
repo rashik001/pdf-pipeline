@@ -281,6 +281,13 @@ def find_roman_risks(boxes: list[dict]) -> list[dict]:
         if not token:
             continue
 
+        # Уже правильная римская цифра латиницей, прочитанная уверенно, — чинить
+        # нечего. Перечит на вырезке тут только вредит: засечка у «I» на
+        # увеличенной картинке читается как «L», и «в IV тысячелетии» в реальной
+        # книге превращалось в «LV». Перечит нужен для кириллических «ХХ» и для
+        # неуверенных коротких слов — они остаются.
+        if token.isascii() and ROMAN_VALID.match(token) and b["conf"] >= LOW_CONF_THRESHOLD:
+            continue
         shape_risk = bool(ROMAN_SHAPE.match(token))
         conf_risk = bool(SHORT_TOKEN.match(token)) and b["conf"] < LOW_CONF_THRESHOLD
         if not (shape_risk or conf_risk):
@@ -449,7 +456,7 @@ def find_weak_words(boxes: list[dict] | None) -> list[dict]:
 LAYER_CHECK_PAGES = 3       # сколько страниц сверяем
 LAYER_CHECK_MIN_WORDS = 40  # на странице короче сравнивать нечего
 LAYER_CHECK_DPI = 200       # ниже 300 для сверки хватает: сличаем слова, не читаем книгу
-LAYER_MATCH_WATCH = 0.55    # порог откалиброван по корпусу, см. CHECKLIST.md
+LAYER_MATCH_WATCH = 0.55    # порог откалиброван по корпусу, см. docs/CHECKLIST.md
 # Ниже этого совпадения стоит заподозрить не документ, а перевёрнутую
 # страницу и перечитать её в других поворотах.
 LAYER_RETRY_BELOW = 0.80
@@ -785,6 +792,7 @@ def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
                 preset = calibration["chosen"]
 
             pages, retried, fixes_total, roman_fixes, weak_words_all = [], 0, 0, [], []
+            confusable_fixes: list[dict] = []
             confirmed_weak_words = 0
             pages_layout: dict[int, tuple[list[dict], float]] = {}   # для текстового слоя PDF
             done = 0
@@ -816,11 +824,20 @@ def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
 
                     page_text, fixes = core.fix_homoglyphs(best["text"])
                     fixes_total += fixes
+                    # путаные буквы старого набора (н/п/и, з/в, т/г…) — по словарю,
+                    # только когда вариант ровно один; каждая правка в отчёт
+                    page_text, conf_fixes = core.fix_confusables(page_text)
+                    confusable_fixes += [dict(f, page=page_no + 1) for f in conf_fixes]
 
                     # координаты слов для текстового слоя PDF — с теми же гомоглиф-
                     # правками, что и page_text, но применёнными к списку слов, а не
                     # к склеенному тексту, иначе связь слово-координата потеряется
                     layout_boxes = _homoglyph_fix_boxes(best["boxes"]) if best["boxes"] else []
+                    if conf_fixes and layout_boxes:
+                        # те же правки — в невидимый слой PDF, слово в слово
+                        swap = {f["before"]: f["after"] for f in conf_fixes}
+                        layout_boxes = [dict(b, text=b["text"].replace(b["text"].strip(_STRIP), swap[b["text"].strip(_STRIP)]))
+                                        if b["text"].strip(_STRIP) in swap else b for b in layout_boxes]
 
                     # точечная проверка римских цифр — только если знаем масштаб пикселей
                     # относительно исходной страницы; после выравнивания перекоса
@@ -975,6 +992,7 @@ def ocr_document(path: Path, out_dir: Path, tri: dict, heavy: bool = True,
                 "retried_pages": retried,
                 "homoglyph_fixes": fixes_total,
                 "roman_numeral_fixes": roman_fixes,
+                "confusable_fixes": confusable_fixes,
                 "weak_words": weak_words_all[:50],  # ограничиваю, чтобы не раздувать документ
                 "confirmed_weak_words": confirmed_weak_words,  # перечитаны отдельно и подтверждены — тревога снята
                 "table_pages": [p["page"] for p in pages if p["hazards"]["table_like"]],

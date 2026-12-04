@@ -3,7 +3,7 @@
 
     python aiview.py https://example.org/статья
     python aiview.py data/site/<doc_id>/p12.html          (локальный файл)
-    python aiview.py URL --source hermitagemuseum.org     (что считать «указанием источника»)
+    python aiview.py URL --source example.org             (что считать «указанием источника»)
 
 Что делает, по шагам — так же, как это описано в КАК_ИИ_ЧИТАЕТ_САЙТ.md:
 

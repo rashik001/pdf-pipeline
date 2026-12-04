@@ -244,6 +244,8 @@ def main() -> int:
     ap.add_argument("--no-layer-check", action="store_true",
                     help="не сверять текстовый слой с напечатанным на странице "
                          "(сверка требует Tesseract и добавляет секунды 3-5 на книгу)")
+    ap.add_argument("--no-index", action="store_true",
+                    help="не обновлять поисковый индекс после прогона")
     args = ap.parse_args()
 
     if args.registry:
@@ -333,6 +335,13 @@ def main() -> int:
     if urgent or minor:
         print(f"\nОчередь на проверку: 🔴 срочно — {urgent}, 🟡 стоит посмотреть — {minor}")
         print(f"  {queue_path}")
+    if not args.no_index:
+        import search
+        print("\nОбновляю поисковый индекс…")
+        s = search.update_index(progress=lambda i, n: print(f"\r  документ {i + 1} из {n}", end="", flush=True))
+        print(f"\r  добавлено {s['added']}, обновлено {s['updated']}, отрывков {s['chunks']}"
+              + ("" if s["vectors"] else f" — только по словам: {s['note']}"))
+        print("  Искать: python search.py \"запрос\" или страница /search в программе")
     if not args.ocr and any(r["вердикт"] in ("обычный скан", "тяжёлый скан", "текст повреждён")
                             for r in rows):
         print("\nЧасть изданий — сканы, текста у них пока нет."

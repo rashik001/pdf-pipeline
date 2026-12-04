@@ -15,11 +15,16 @@ from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 
+import os
+
 import numpy as np
 import pymupdf
 
 SCHEMA_VERSION = "1.0"
-RIGHTS_HOLDER = "Государственный Эрмитаж"
+# Правообладатель изданий — пишется в document.json (rights.holder) и в подписи
+# раздела для машин. Задаётся переменной окружения, по умолчанию не указан:
+# программа не знает, чьи это книги, и не должна выдумывать.
+RIGHTS_HOLDER = os.environ.get("PDF_PIPELINE_RIGHTS_HOLDER") or None
 
 # --- пороги триажа ------------------------------------------------------
 MIN_CHARS_PER_PAGE = 100    # меньше — страница считается пустой по тексту
@@ -143,7 +148,7 @@ def text_from_geometry(boxes: list[dict], line_tol: float = 3.0) -> str:
     после каждого слова. Просто склеить все строки подряд тоже нельзя:
     в выходных данных каталога фамилии стоят на разных строках, и
     слипаться в один абзац они не должны — проверено на реальном
-    каталоге Штиглица.
+    каталоге с выходными данными на последней странице.
 
     Абзац отделяется там, где вертикальный промежуток между строками
     заметно больше обычного межстрочного для этой страницы.
@@ -1000,7 +1005,7 @@ URGENT_CONF_THRESHOLD = 80.0   # ниже — явно плохой проход
 #      реально проверенных нормальных книг — 88.6%.
 # Ниже этой доли совпадения слоя с напечатанным — уже не «книга со сложной
 # вёрсткой», а расхождение. Порог поставлен ниже худшей из реально проверенных
-# книг (0.576 — скан с чужим распознаванием), калибровка в CHECKLIST.md.
+# книг (0.576 — скан с чужим распознаванием), калибровка в docs/CHECKLIST.md.
 LAYER_MATCH_URGENT = 0.50
 
 DICT_MIN_WORDS = 50          # меньше слов по всей книге — считать нечего
@@ -1025,6 +1030,89 @@ def _get_morph():
         import pymorphy3
         _MORPH = pymorphy3.MorphAnalyzer()
     return _MORPH
+
+
+# Буквы, которые Tesseract путает на старом типографском наборе: у «н», «п»,
+# «и» одна и та же пара вертикальных штрихов, отличается только перекладина;
+# «з» и «в», «с» и «о», «т» и «г» сливаются, когда краска легла неровно.
+# Получено на реальном скане книги 1936 года по ручному эталону, см. CHECKLIST.
+CONFUSABLE = {
+    "н": "пи", "п": "ниц", "и": "нп", "ц": "п",
+    "з": "в", "в": "з", "с": "ое", "о": "с", "е": "с",
+    "т": "г", "г": "т", "ш": "щ", "щ": "ш",
+}
+_CYR_WORD = re.compile(r"[А-Яа-яЁё]+")
+# Целое кириллическое слово: не кусок токена вроде «Сау1еПа» с латиницей или цифрой.
+_CONF_TOKEN = re.compile(r"(?<![\w-])[А-Яа-яЁё]+(?![\w-])")
+
+
+def _confusable_variants(w: str, max_subs: int):
+    """Все варианты слова с заменой ровно max_subs путаных букв."""
+    import itertools
+    pos = [i for i, ch in enumerate(w) if ch in CONFUSABLE]
+    for idx in itertools.combinations(pos, max_subs):
+        for alts in itertools.product(*(CONFUSABLE[w[i]] for i in idx)):
+            chars = list(w)
+            for i, a in zip(idx, alts):
+                chars[i] = a
+            yield "".join(chars)
+
+
+def fix_confusable_word(word: str) -> str | None:
+    """
+    Исправление для одного слова или None. Срабатывает, только если:
+    слова нет в словаре, в нём 3+ буквы, и среди вариантов с заменой одной
+    путаной буквы ровно один словарный (если таких нет — двух букв, и тоже
+    ровно один). Два и больше словарных варианта — не угадываем, оставляем
+    как есть: слово и так попадёт в список «вне словаря» в review.md.
+    """
+    if len(word) < 4 or not _CYR_WORD.fullmatch(word):
+        return None
+    # С заглавной — часто имя или фамилия, которых нет в словаре («Верн»
+    # превращался в «Верп»): короткие имена не трогаем совсем.
+    if word[0].isupper() and len(word) < 5:
+        return None
+    morph = _get_morph()
+    low = word.lower()
+    if morph.word_is_known(low):
+        return None
+    for subs in (1, 2):
+        found = {v for v in _confusable_variants(low, subs) if morph.word_is_known(v)}
+        if len(found) == 1:
+            fixed = found.pop()
+            if word.isupper():
+                return fixed.upper()
+            if word[0].isupper():
+                return fixed[0].upper() + fixed[1:]
+            return fixed
+        if found:
+            return None
+    return None
+
+
+def fix_confusables(text: str) -> tuple[str, list[dict]]:
+    """
+    Словарная правка путаных букв в тексте распознавания (только M2/M3:
+    в чужом текстовом слое источник истины — он сам, его не трогаем).
+    Возвращает текст и список правок {before, after} — все они идут в
+    document.json и review.md, ничего не меняется молча.
+    """
+    fixes = []
+
+    def repl(m):
+        w = m.group(0)
+        # Обрывок слова после переноса, который не склеился («фонетиче-\nские»):
+        # словарь его не знает, а «исправление» превращает хвост в чужое слово.
+        before = text[max(0, m.start() - 4):m.start()]
+        if before.rstrip("\n ‘'\"«“").endswith("-"):
+            return w
+        f = fix_confusable_word(w)
+        if f and f != w:
+            fixes.append({"before": w, "after": f})
+            return f
+        return w
+
+    return _CONF_TOKEN.sub(repl, text), fixes
 
 
 def dictionary_check(pages: list[dict]) -> dict | None:
@@ -1357,14 +1445,24 @@ def build_review_report(record: dict) -> dict:
     fixes = stats.get("roman_numeral_fixes") or []
     homoglyphs = stats.get("homoglyph_fixes") or 0
     confirmed = stats.get("confirmed_weak_words") or 0
-    if fixes or homoglyphs or confirmed:
+    conf_fixes = stats.get("confusable_fixes") or []
+    if fixes or homoglyphs or confirmed or conf_fixes:
         lines += ["## Что программа проверила и исправила сама", "",
-                   "Для прозрачности, не для проверки — эти правки уже подтверждены "
-                   "отдельным перечитыванием.", ""]
+                   "Для прозрачности: эти правки программа сделала сама. Римские цифры и "
+                   "слабые слова подтверждены отдельным перечитыванием, остальные — по "
+                   "правилам, описанным в каждой строке.", ""]
         if homoglyphs:
             lines.append(f"- гомоглифов (кириллица/латиница) исправлено: {homoglyphs}")
         for f in fixes:
             lines.append(f"- стр. {f['page']}: «{f['before']}» → «{f['after']}» (римская цифра)")
+        if conf_fixes:
+            lines.append(f"- похожих букв исправлено по словарю ({len(conf_fixes)}): слова не было "
+                         "в словаре, а замена одной-двух похожих букв давала ровно одно словарное слово. "
+                         "Если среди них есть ошибка — это имя или термин, сверьте со страницей:")
+            for f in conf_fixes[:200]:
+                lines.append(f"  - стр. {f['page']}: «{f['before']}» → «{f['after']}»")
+            if len(conf_fixes) > 200:
+                lines.append(f"  - ...и ещё {len(conf_fixes) - 200}")
         if confirmed:
             lines.append(f"- слов было под вопросом, но перечит на увеличенной картинке "
                           f"совпал с уже распознанным и снял вопрос: {confirmed}")

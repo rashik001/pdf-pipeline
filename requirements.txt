@@ -11,3 +11,8 @@ pillow>=10.0
 pymorphy3>=2.0
 pymorphy3-dicts-ru>=2.4
 markdown>=3.5
+# Поиск по смыслу: локальная модель через ONNX, без PyTorch. Для Python 3.15
+# пока нет onnxruntime — там поиск работает только по словам, но работает.
+fastembed>=0.7,<1; python_version < "3.15"
+# MCP-сервер для ИИ-клиентов (Claude Desktop, Claude Code и др.)
+mcp>=2,<3

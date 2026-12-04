@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Поиск по документам</title>
+<link rel="stylesheet" href="/static/app.css?v=9">
+<style>
+  .search-box { display:flex; gap:10px; margin:0 0 14px; }
+  .search-box input {
+    flex:1; font:inherit; font-size:18px; padding:13px 16px; border:1px solid var(--line);
+    border-radius:10px; background:var(--card); color:var(--text); outline:none;
+  }
+  .search-box input:focus { border-color:var(--green); box-shadow:0 0 0 3px var(--green-soft); }
+  .search-box button {
+    font:inherit; font-size:16px; padding:0 22px; border:0; border-radius:10px;
+    background:var(--green); color:#fff; cursor:pointer;
+  }
+  .search-box button:hover { background:var(--green-dark); }
+  .modes { display:flex; gap:18px; flex-wrap:wrap; color:var(--muted); font-size:14px; margin-bottom:8px; }
+  .modes label { cursor:pointer; }
+  .status { color:var(--muted); font-size:13px; min-height:20px; margin:6px 0 22px; }
+  .hit {
+    background:var(--card); border:1px solid var(--line); border-radius:10px;
+    padding:16px 18px; margin:0 0 12px;
+  }
+  .hit h3 { font-family:Georgia,serif; font-size:17px; margin:0 0 2px; color:var(--green-dark); }
+  .hit .meta { color:var(--muted); font-size:13px; margin-bottom:8px; }
+  .hit .snip { font-size:15px; line-height:1.6; }
+  .hit mark { background:var(--ochre-soft); color:var(--ochre-dark); padding:0 2px; border-radius:3px; }
+  .hit .actions { display:flex; gap:14px; flex-wrap:wrap; margin-top:10px; font-size:13px; }
+  .hit .actions a { color:var(--green); }
+  .tag {
+    display:inline-block; font:500 11px/1.6 "Segoe UI",system-ui,sans-serif; padding:1px 8px; border-radius:20px; margin-left:6px;
+    background:var(--green-soft); color:var(--green-dark); vertical-align:2px;
+  }
+  .tag.meaning { background:var(--ochre-soft); color:var(--ochre-dark); }
+  .more { color:var(--muted); font-size:13px; margin-top:8px; }
+  .more a { color:var(--muted); }
+  .empty { color:var(--muted); text-align:center; padding:40px 0; }
+  .hint { color:var(--muted); font-size:13px; line-height:1.7; margin-top:40px; border-top:1px solid var(--line); padding-top:16px; }
+  .hint code { background:var(--green-soft); padding:1px 5px; border-radius:4px; font-size:12px; }
+  details.cite { margin-top:8px; font-size:13px; color:var(--muted); }
+  details.cite summary { cursor:pointer; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <div class="kicker">pdf-pipeline · поиск</div>
+    <h1>Поиск по документам</h1>
+    <div class="sub">По словам и по смыслу во всём, что обработано ·
+      <a href="/" style="color:inherit">Загрузка PDF</a> · <a href="/settings" style="color:inherit">Настройки</a></div>
+  </div>
+</header>
+
+<main class="wrap" style="padding-top:44px">
+  <form class="search-box" id="f">
+    <input id="q" name="q" type="search" autocomplete="off" autofocus
+           placeholder="Например: машина, как растения получают энергию, гробницы фараонов">
+    <button type="submit">Найти</button>
+  </form>
+  <div class="modes">
+    <label><input type="radio" name="mode" value="smart" checked> Умный: слова + смысл</label>
+    <label><input type="radio" name="mode" value="words"> Только по словам</label>
+    <label><input type="radio" name="mode" value="meaning"> Только по смыслу</label>
+  </div>
+  <div class="status" id="status"></div>
+  <div id="results"></div>
+
+  <div class="hint">
+    <b>Как это ищет.</b> «По словам» — совпадение слов в любой форме: «машину», «машины», «машин» найдут
+    друг друга. «По смыслу» — локальная нейросеть сравнивает смысл запроса и текста, поэтому «легковушка»
+    находит статью про автомобиль, даже если такого слова там нет. Умный режим объединяет оба списка.<br>
+    <b>Для программ и ИИ.</b> Тот же поиск отдаётся в JSON: <code>/api/search?q=…</code>, страница целиком —
+    <code>/api/page/&lt;doc_id&gt;/&lt;страница&gt;</code>. Для Claude и других ИИ-клиентов есть MCP-сервер:
+    <code>python mcp_server.py</code> — подробно в docs/ПОИСК.md.
+  </div>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const safeUrl = u => /^https?:\/\//i.test(u || "") || /^\/file\//.test(u || "") ? u : null;
+
+async function run(push = true) {
+  const q = $("#q").value.trim();
+  const mode = document.querySelector("input[name=mode]:checked").value;
+  if (!q) { $("#results").innerHTML = ""; $("#status").textContent = ""; return; }
+  if (push) history.replaceState(null, "", `?q=${encodeURIComponent(q)}&mode=${mode}`);
+  $("#status").textContent = "Ищу…";
+  const t0 = performance.now();
+  let r;
+  try {
+    r = await (await fetch(`/api/search?q=${encodeURIComponent(q)}&mode=${mode}&limit=30`)).json();
+  } catch (e) {
+    $("#status").textContent = "Сервер не ответил — запущена ли программа?";
+    return;
+  }
+  const ms = Math.round(performance.now() - t0);
+  // в выдаче — документ один раз, с лучшим отрывком; остальные страницы — ссылками
+  const byDoc = new Map();
+  for (const x of r.results) {
+    if (!byDoc.has(x.doc_id)) byDoc.set(x.doc_id, {best: x, more: []});
+    else byDoc.get(x.doc_id).more.push(x);
+  }
+  const groups = [...byDoc.values()];
+  $("#status").textContent = (r.note ? "⚠ " + r.note + " · " : "") +
+    (groups.length ? `Документов: ${groups.length}, отрывков: ${r.results.length} · ${ms} мс` : "");
+  if (!groups.length) { $("#results").innerHTML = `<div class="empty">Ничего не нашлось. Попробуйте другими словами или в умном режиме.</div>`; return; }
+  $("#results").innerHTML = groups.map(({best: x, more}) => {
+    const tags = x.found_by.map(k => k === "words" ? `<span class="tag">по словам</span>` : `<span class="tag meaning">по смыслу</span>`).join("");
+    const meta = [x.author, x.year, `страница ${x.page}`, x.ocr ? "текст распознан со скана" : ""].filter(Boolean).map(esc).join(" · ");
+    const orig = safeUrl(x.original);
+    const pages = [...new Map(more.filter(m => m.page !== x.page).map(m => [m.page, m])).values()];
+    const moreHtml = pages.length ? `<div class="more">Ещё в этом документе: ` +
+      pages.slice(0, 10).map(m => `<a href="${esc(m.local_pdf)}" target="_blank">стр. ${m.page}</a>`).join(", ") + `</div>` : "";
+    return `<div class="hit">
+      <h3>${esc(x.title)}${tags}</h3>
+      <div class="meta">${meta}</div>
+      <div class="snip">${x.snippet_html}</div>
+      <div class="actions">
+        <a href="${esc(x.local_pdf)}" target="_blank">Открыть страницу ${x.page} в PDF →</a>
+        ${orig ? `<a href="${esc(orig)}" target="_blank">Оригинал на сайте</a>` : ""}
+      </div>
+      <details class="cite"><summary>Как сослаться</summary>${esc(x.citation)}</details>
+      ${moreHtml}
+    </div>`;
+  }).join("");
+}
+
+$("#f").addEventListener("submit", e => { e.preventDefault(); run(); });
+document.querySelectorAll("input[name=mode]").forEach(r => r.addEventListener("change", () => run()));
+const p = new URLSearchParams(location.search);
+if (p.get("q")) {
+  $("#q").value = p.get("q");
+  const m = document.querySelector(`input[name=mode][value="${p.get("mode")}"]`);
+  if (m) m.checked = true;
+  run(false);
+}
+</script>
+</body>
+</html>
