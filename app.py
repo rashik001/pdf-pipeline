@@ -406,7 +406,7 @@ def api_search(q: str = "", mode: str = "smart", limit: int = 20):
     """
     if mode not in ("smart", "words", "meaning"):
         mode = "smart"
-    search.update_index()
+    search.update_index(include_vectors=mode != "words")
     r = search.search(q, max(1, min(limit, 50)), mode)
     for x in r["results"]:
         x["local_pdf"] = f"/file/{x['doc_id']}#page={x['page']}"

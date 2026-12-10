@@ -21,7 +21,7 @@ macOS · Windows · English and Russian OCR · Local web app
 
 1. **[Download the ZIP](https://github.com/rashik001/pdf-pipeline/archive/refs/heads/main.zip) and extract it.** GitHub access to the repository is currently required.
 2. **Install.** On macOS, open Terminal in the extracted folder and run `bash setup-mac.command`. On Windows, double-click `setup-windows.bat`. The scripts set up an isolated Python environment and check Tesseract. Use Python **3.12** for the recommended setup.
-3. **Run.** On macOS, run `bash run.command`. On Windows, double-click `run.bat`. Open **<http://127.0.0.1:8000>** and drop in a PDF. Select **Поиск** to search processed documents.
+3. **Run.** On macOS, run `bash run.command`. On Windows, double-click `run.bat`. Open **<http://127.0.0.1:8000>** and drop in a PDF. Select **Поиск** to search processed documents. Select **Только по словам** to search without downloading the semantic model.
 
 Start with a PDF that already has selectable text. For scanned pages, install Tesseract with both `rus` and `eng` language data. Keep the terminal window open while you use the app.
 

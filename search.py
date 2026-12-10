@@ -219,7 +219,7 @@ def _doc_row(doc: dict, mtime: float) -> tuple:
             src.get("filename"), mtime)
 
 
-def update_index(rebuild: bool = False, progress=None) -> dict:
+def update_index(rebuild: bool = False, progress=None, *, include_vectors: bool = True) -> dict:
     """
     Добавляет новые и изменившиеся документы, убирает удалённые. Векторы
     считаются, только если доступна модель; если модель другая, чем у
@@ -229,7 +229,7 @@ def update_index(rebuild: bool = False, progress=None) -> dict:
     with _LOCK:
         con = connect()
         emb = embedder()
-        use_vec = emb.available
+        use_vec = include_vectors and emb.available
         old_model = (con.execute("SELECT value FROM meta WHERE key='model'").fetchone() or [None])[0]
         if rebuild:
             con.executescript("DELETE FROM docs; DELETE FROM chunks; DELETE FROM chunks_fts;")
@@ -451,7 +451,7 @@ def main() -> int:
         print(f"\nДобавлено {s['added']}, обновлено {s['updated']}, убрано {s['removed']}, отрывков {s['chunks']}.")
         print(f"Смысловой поиск: {'да, модель ' + s['model'] if s['vectors'] else 'нет — ' + str(s['note'])}")
         return 0
-    update_index()
+    update_index(include_vectors=a.mode != "words")
     r = search(a.query, a.n, a.mode)
     if r["note"]:
         print(f"⚠ {r['note']}\n")
