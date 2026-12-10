@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import zipfile
@@ -31,6 +32,7 @@ import search
 BASE = Path(__file__).parent
 UPLOADS = BASE / "data" / "uploads"
 OUT = BASE / "data" / "out"
+_DOC_ID = re.compile(r"[0-9a-f]{16}")
 for d in (UPLOADS, OUT):
     d.mkdir(parents=True, exist_ok=True)
 
@@ -93,15 +95,17 @@ def index():
 
 @app.post("/api/process")
 async def process(file: UploadFile = File(...)):
-    if not file.filename.lower().endswith(".pdf"):
+    filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    if not filename.lower().endswith(".pdf"):
         return JSONResponse({"error": "Нужен файл PDF"}, status_code=400)
 
-    tmp = UPLOADS / f"_tmp_{file.filename}"
+    tmp = None
     try:
-        with tmp.open("wb") as f:
+        with tempfile.NamedTemporaryFile(dir=UPLOADS, suffix=".pdf", delete=False) as f:
+            tmp = Path(f.name)
             shutil.copyfileobj(file.file, f)
 
-        tri = core.triage(tmp, original_name=file.filename)
+        tri = core.triage(tmp, original_name=filename)
         doc_id = tri["sha256"][:16]
         stored = UPLOADS / f"{doc_id}.pdf"
         tmp.replace(stored)
@@ -166,7 +170,7 @@ async def process(file: UploadFile = File(...)):
         traceback.print_exc()
         return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
     finally:
-        if tmp.exists():
+        if tmp is not None:
             tmp.unlink(missing_ok=True)
 
 
@@ -199,6 +203,8 @@ def _run_ocr(doc_id: str, heavy: bool):
 
 @app.post("/api/ocr/{doc_id}")
 def start_ocr(doc_id: str, heavy: bool = True):
+    if not _DOC_ID.fullmatch(doc_id):
+        return JSONResponse({"error": "Файл не найден"}, status_code=404)
     if not (OUT / doc_id / "triage.json").is_file():
         return JSONResponse({"error": "Файл не найден"}, status_code=404)
     job = JOBS.get(doc_id)
@@ -260,6 +266,8 @@ def _run_describe(doc_id: str):
 
 @app.post("/api/describe/{doc_id}")
 def start_describe(doc_id: str):
+    if not _DOC_ID.fullmatch(doc_id):
+        return JSONResponse({"error": "Файл не найден"}, status_code=404)
     if not (OUT / doc_id / "images.json").is_file():
         return JSONResponse({"error": "У этой книги нет перечня картинок"}, status_code=404)
     if not describe.is_configured():
@@ -381,7 +389,7 @@ def _download_images(doc_id: str):
 
 # --- поиск по всем документам: страница для людей и API для программ и ИИ ---
 
-_DOC_ID = __import__("re").compile(r"[0-9a-f]{16}")
+
 
 
 @app.get("/search", response_class=HTMLResponse)
@@ -431,6 +439,8 @@ def original_pdf(doc_id: str):
 
 @app.get("/download/{doc_id}/{fmt}")
 def download(doc_id: str, fmt: str):
+    if not _DOC_ID.fullmatch(doc_id):
+        return JSONResponse({"error": "Файл не найден"}, status_code=404)
     names = {"txt": "book.txt", "md": "book.md", "json": "document.json", "triage": "triage.json",
              "pdf": "book_searchable.pdf", "review": "review.md", "html": "book.html"}
     if fmt == "images":

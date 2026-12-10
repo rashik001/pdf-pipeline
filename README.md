@@ -1,195 +1,65 @@
 <div align="center">
 
-# pdf-pipeline
+# PDF Pipeline
 
-**PDF → текст, который понимают люди, программы экранного доступа и нейросети.**
-<br>Перетащили PDF — получили чистый текст, поиск по смыслу и страницы, которые ИИ найдёт и процитирует со ссылкой на оригинал.
+**Turn scanned collections into searchable, citable documents.**
 
-Бесплатно · работает без интернета · данные не покидают компьютер · macOS и Windows
+Extract text from PDFs, OCR scans, and search across a local collection.
+Built for archives, libraries, museums, and anyone working with digitized books.
 
-<br>
+[**Download ZIP**](https://github.com/rashik001/pdf-pipeline/archive/refs/heads/main.zip) · [**Quick start**](#quick-start) · [**Русский**](README.ru.md) · [**Releases**](https://github.com/rashik001/pdf-pipeline/releases)
 
-<img src="docs/img/poisk.png" width="820" alt="Поиск по документам: запрос «легковушка» находит статью «Автомобиль»">
+macOS · Windows · English and Russian OCR · Local web app
 
-<sub>Запрос «легковушка» находит статью «Автомобиль», хотя такого слова в ней нет: это поиск по смыслу.</sub>
+<img src="docs/img/poisk.png" width="840" alt="Semantic search in the local web app. A Russian query for passenger car finds a page titled Automobile.">
+
+<sub>Search by meaning, jump to the original page, and copy a citation. The app interface is in Russian.</sub>
 
 </div>
 
----
+## Quick start
 
-## Зачем это
+1. **[Download the ZIP](https://github.com/rashik001/pdf-pipeline/archive/refs/heads/main.zip) and extract it.** GitHub access to the repository is currently required.
+2. **Install.** On macOS, open Terminal in the extracted folder and run `bash setup-mac.command`. On Windows, double-click `setup-windows.bat`. The scripts set up an isolated Python environment and check Tesseract. Use Python **3.12** for the recommended setup.
+3. **Run.** On macOS, run `bash run.command`. On Windows, double-click `run.bat`. Open **<http://127.0.0.1:8000>** and drop in a PDF. Select **Поиск** to search processed documents.
 
-У музеев, библиотек, архивов и вузов лежат тысячи документов в PDF. Человек
-их прочитает. Машина — нет: половина из них сканы-картинки без текста,
-другая половина — текст без структуры. Отсюда три проблемы:
+Start with a PDF that already has selectable text. For scanned pages, install Tesseract with both `rus` and `eng` language data. Keep the terminal window open while you use the app.
 
-- **незрячий читатель** открывает скан, и программа экранного доступа молчит;
-- **сотрудник** не может найти, в каком из трёхсот каталогов упоминается нужный предмет;
-- **нейросети** — ChatGPT, Claude, Алиса — не видят этих документов и не могут на них сослаться.
+## What you get
 
-pdf-pipeline решает все три.
+| From a PDF | What you can do with it |
+| --- | --- |
+| **Text per page** | Export TXT, Markdown, HTML, and structured JSON. |
+| **OCR for scans** | Add a searchable text layer to recognized scans and review flagged content in `review.md`. |
+| **Search across documents** | Find Russian word forms or related concepts, then open the source page. |
+| **Sources for AI tools** | Query the collection through MCP or generate static HTML pages with source references. |
 
-## Что умеет
-
-<table>
-<tr>
-<td width="50%" valign="top">
-
-### Текст из любого PDF
-Сам определяет, что перед ним: текстовый PDF, обычный скан, тяжёлый скан или
-битая кодировка — и выбирает способ. Сканы распознаёт Tesseract с подбором
-обработки под конкретную книгу. После распознавания чинит то, на чём
-спотыкается любой OCR: латиницу вместо кириллицы, римские цифры, похожие
-буквы старого набора («кампя» → «камня»).
-
-</td>
-<td width="50%" valign="top">
-
-### Поиск по словам и по смыслу
-По всем обработанным документам сразу. «Машину», «машины», «машин» находят
-друг друга; «легковушка» находит автомобиль, «огнедышащая гора» — вулкан.
-Локальная нейросеть, без видеокарты и без интернета. Результат — сразу
-на нужной странице PDF.
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-### Для ИИ: MCP и раздел сайта
-**MCP-сервер** — Claude Desktop и Claude Code ищут по вашим документам
-сами и отвечают со ссылкой на страницу. **Раздел для сайта** — у каждой
-страницы документа свой адрес и подпись с источником *внутри текста*,
-поэтому даже вырванный кусок ведёт к оригиналу.
-
-</td>
-<td valign="top">
-
-### Доступность и честность
-Возвращает в сканы невидимый текстовый слой: PDF начинает читаться вслух.
-Ничего не выдумывает: где не уверена — таблица, формула, слабое слово, —
-программа не угадывает, а пишет в `review.md`, куда посмотреть человеку.
-Каждое автоматическое исправление видно в отчёте.
-
-</td>
-</tr>
-</table>
-
-## Как это выглядит
-
-| Загрузка и список документов | Страница для ИИ: подпись источника в тексте |
-|---|---|
-| <img src="docs/img/zagruzka.png" alt="Главная страница: загрузка PDF и таблица обработанных документов"> | <img src="docs/img/dlya-ii.png" alt="Страница документа для ИИ: текст с подписями источника и ссылкой на страницу оригинала"> |
-
-## Как это работает
-
-```mermaid
-flowchart LR
-    A[PDF] --> B{Триаж}
-    B -->|есть текст| C[Извлечение текста]
-    B -->|скан| D[Распознавание<br>Tesseract + правки]
-    C --> E[document.json<br>единый формат]
-    D --> E
-    E --> F[TXT · Markdown · HTML<br>PDF с текстовым слоем]
-    E --> G[(Поисковый индекс<br>слова + смысл)]
-    E --> H[Раздел сайта<br>для внешних ИИ]
-    G --> I[Страница поиска<br>для людей]
-    G --> J[MCP-сервер и API<br>для ИИ]
-```
-
-Каждый документ, каким бы путём он ни прошёл, ложится в один формат —
-`document.json`: текст по страницам, метаданные, найденные проблемы. Всё
-остальное — форматы, поиск, раздел сайта — строится из него.
-
-## Начать за пять минут
-
-**1. Установка — двойной щелчок.** Скрипт сам найдёт или поставит Python и
-Tesseract с русским языком, соберёт окружение и в конце скажет, что реально
-встало.
-
-| macOS | Windows |
-|---|---|
-| `setup-mac.command` | `setup-windows.bat` |
-
-**2. Запуск** — `run.command` (macOS) или `run.bat` (Windows). Откроется браузер
-с программой на `http://127.0.0.1:8000`.
-
-**3. Перетащите PDF.** Дальше программа всё делает сама. Поиск — вкладка «Поиск».
-
-Подробно, включая «что делать, если система не даёт открыть файл», —
-[docs/УСТАНОВКА.md](docs/УСТАНОВКА.md).
+The web app listens on your machine. Extraction, OCR, and search run locally. Dependencies and the semantic model are downloaded the first time they are needed. Optional AI image descriptions send images to the endpoint you configure. A connected MCP client receives the excerpts it requests. Publish exported pages only when you intend to share their contents.
 
 <details>
-<summary><b>Из командной строки</b></summary>
+<summary><b>Batch processing and static export</b></summary>
+
+With the project's virtual environment active, run these from the project folder.
 
 ```bash
-python batch.py ~/документы --ocr          # обработать всю папку, включая сканы
-python search.py "гробницы фараонов"       # найти
-python webout.py --base-url https://сайт/docs --sources sources.csv   # раздел для сайта
-python aiview.py https://сайт/статья       # как страницу видит ИИ-краулер
+python batch.py ./pdfs --ocr
+python search.py "historic architecture"
+python webout.py --base-url https://example.org/documents
 ```
 
 </details>
 
-<details>
-<summary><b>Подключить к Claude</b></summary>
+## Documentation
 
-```bash
-claude mcp add pdf-pipeline -- /путь/pdf-pipeline/.venv/bin/python /путь/pdf-pipeline/mcp_server.py
-```
+| Guide | Covers |
+| --- | --- |
+| [Русская версия](README.ru.md) | Russian overview and quick start |
+| [Installation and troubleshooting (RU)](docs/УСТАНОВКА.md) | Setup, missing OCR languages, and launching from the terminal |
+| [User guide (RU)](docs/РУКОВОДСТВО.md) | Formats, batch processing, and settings |
+| [Search and MCP (RU)](docs/ПОИСК.md) | Search modes, model, API, and client configuration |
+| [Architecture (RU)](docs/ARCHITECTURE.md) | Processing stages and exports |
+| [Changelog (RU)](CHANGELOG.md) | Version history |
 
-Для Claude Desktop и других клиентов — [docs/ПОИСК.md](docs/ПОИСК.md#4-для-ии-mcp-сервер).
+The project is in the 0.x series. Review OCR output before publishing. Project license pending.
 
-</details>
-
-## Цифры, а не обещания
-
-Всё измерено на настоящих документах; стенды лежат в `bench/`, любой может повторить.
-
-| Что | Результат |
-|---|---|
-| Распознавание книжного скана 1936 года, ошибок в символах | **0,1–1,3%** (Tesseract + правка похожих букв) |
-| То же, ошибок в словах на трудной странице | **9,6% → 5,6%** после правки похожих букв |
-| Альтернатива — RapidOCR (PP-OCRv5) на том же скане | 12–32% ошибок в символах — поэтому не он |
-| Поиск: правильный документ первым | **96%** запросов (только по словам — 84%) |
-| Скорость поиска | десятки миллисекунд на запрос, на обычном ноутбуке |
-| Подпись источника в каждом куске, который возьмёт ИИ | **208 из 208** страниц тестовой книги |
-
-Как мерили и почему выбрано именно это — [РАСПОЗНАВАНИЕ](docs/РАСПОЗНАВАНИЕ.md), [ПОИСК](docs/ПОИСК.md).
-
-## Документация
-
-| | |
-|---|---|
-| [Руководство пользователя](docs/РУКОВОДСТВО.md) | всё о работе с программой: форматы, пакетный прогон, реестр, настройки |
-| [Установка](docs/УСТАНОВКА.md) | пошагово, для компьютера, на котором нет ничего |
-| [Как устроено](docs/ARCHITECTURE.md) | весь стек простыми словами — от загрузки файла до результата |
-| [Распознавание](docs/РАСПОЗНАВАНИЕ.md) | сравнение OCR-движков 2026 года на русском скане, правка похожих букв |
-| [Поиск](docs/ПОИСК.md) | поиск по словам и по смыслу, выбор модели, MCP-сервер, API |
-| [Как ИИ читает сайт](docs/КАК_ИИ_ЧИТАЕТ_САЙТ.md) | в каком виде выкладывать документы, чтобы ИИ их находил и цитировал |
-| [Трудные случаи](docs/CHECKLIST.md) | живой журнал: каждая найденная ошибка — что было, почему, как починили |
-| [Журнал изменений](CHANGELOG.md) | что нового в каждой версии |
-
-## Из чего собрано
-
-Только свободное ПО, ничего платного:
-[Tesseract](https://github.com/tesseract-ocr/tesseract) — распознавание ·
-[PyMuPDF](https://pymupdf.readthedocs.io) и pymupdf4llm — работа с PDF ·
-[pymorphy3](https://github.com/no-plagiarism/pymorphy3) — русская морфология ·
-[fastembed](https://github.com/qdrant/fastembed) + [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) — поиск по смыслу ·
-SQLite FTS5 — полнотекстовый индекс ·
-[FastAPI](https://fastapi.tiangolo.com) — интерфейс ·
-[MCP](https://modelcontextprotocol.io) — связь с ИИ-клиентами.
-
-## Состояние
-
-Рабочий инструмент, версия 0.x: формат `document.json` стабилен на практике, но
-формально может меняться между минорными версиями. Эта версия проверена на macOS; установка на
-Windows проверялась на прошлых версиях. Что дальше — разбор многоколоночной
-вёрстки (Docling) и разметка сущностей по CIDOC CRM — в
-[docs/CHECKLIST.md](docs/CHECKLIST.md#что-дальше-по-порядку).
-
-## Лицензия
-
-Пока не выбрана. Проект использует PyMuPDF (AGPL-3.0), поэтому при открытой
-публикации совместимый вариант — AGPL-3.0.
+If PDF Pipeline helps with your collection, give it a star on GitHub.

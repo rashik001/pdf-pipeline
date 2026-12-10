@@ -30,11 +30,7 @@ echo ""
 echo "  Конвейер машиночитаемых изданий — установка на macOS"
 echo "  Папка: $(pwd)"
 
-# Файлы, скачанные браузером, macOS помечает «карантином» и отказывается
-# запускать двойным кликом. Раз этот скрипт уже запустился — снимаю метку
-# со всей папки, чтобы потом run.command открылся без ругани, и возвращаю
-# право на запуск: при распаковке ZIP оно теряется.
-xattr -dr com.apple.quarantine . 2>/dev/null
+# Сохраняем системную проверку загруженных файлов.
 chmod +x run.command setup-mac.command 2>/dev/null
 
 # ── 1. Python ────────────────────────────────────────────────────────────
@@ -72,10 +68,10 @@ else
   bad "Python 3.10 или новее не найден"
   if load_brew; then
     echo ""
-    read -p "  Поставить Python через Homebrew? [Д/н] " a
+    read -p "  Поставить Python через Homebrew? [д/Н] " a
     case "$a" in
       [nNнН]*) ;;
-      *) brew install python@3.12 && load_brew ;;
+      [yYдД]*) brew install python@3.12 && load_brew ;;
     esac
   else
     echo ""
@@ -84,18 +80,18 @@ else
     echo "  вашей учётной записи Mac (это нормально, пароль нужен системе,"
     echo "  а не скрипту)."
     echo ""
-    read -p "  Поставить Homebrew? [Д/н] " a
+    read -p "  Поставить Homebrew? [д/Н] " a
     case "$a" in
-      [nNнН]*)
+      [yYдД]*)
+        /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+        load_brew && brew install python@3.12
+        ;;
+      *)
         echo ""
         echo "  Тогда поставьте Python вручную: откройте python.org/downloads,"
         echo "  скачайте macOS installer версии 3.12 и запустите его."
         echo "  После этого запустите этот скрипт ещё раз."
         finish 1
-        ;;
-      *)
-        /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-        load_brew && brew install python@3.12 && load_brew
         ;;
     esac
   fi
@@ -132,10 +128,10 @@ else
   echo "  сканов (модули M2 и M3). Занимает около 120 МБ вместе с языками."
   echo ""
   if load_brew; then
-    read -p "  Поставить Tesseract с языками через Homebrew? [Д/н] " a
+    read -p "  Поставить Tesseract с языками через Homebrew? [д/Н] " a
     case "$a" in
       [nNнН]*) ;;
-      *) brew install tesseract tesseract-lang ;;
+      [yYдД]*) brew install tesseract tesseract-lang ;;
     esac
   else
     warn "Homebrew нет — поставить Tesseract автоматически не могу"
@@ -202,7 +198,7 @@ fi
 
 echo "  Готово. Дальше запускать программу двойным кликом по run.command"
 echo ""
-read -p "  Запустить прямо сейчас? [Д/н] " a
+read -p "  Запустить прямо сейчас? [д/Н] " a
 case "$a" in
   [nNнН]*) finish 0 ;;
   *) exec ./run.command ;;
