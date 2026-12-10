@@ -19,7 +19,7 @@ macOS · Windows · OCR на русском и английском · Лока�
 
 ## Быстрый старт
 
-1. **[Скачайте ZIP](https://github.com/rashik001/pdf-pipeline/archive/refs/heads/main.zip) и распакуйте.** Сейчас для скачивания нужен доступ к репозиторию на GitHub.
+1. **[Скачайте ZIP](https://github.com/rashik001/pdf-pipeline/archive/refs/heads/main.zip) и распакуйте.**
 2. **Установите.** На macOS откройте Терминал в распакованной папке и выполните `bash setup-mac.command`. На Windows откройте `setup-windows.bat` двойным щелчком. Скрипты создадут отдельное окружение Python и проверят Tesseract. Рекомендуемая версия Python — **3.12**.
 3. **Запустите.** На macOS выполните `bash run.command`, на Windows откройте `run.bat`. Перейдите на **<http://127.0.0.1:8000>** и перетащите PDF. Обработанные документы появятся во вкладке «Поиск». Выберите «Только по словам», чтобы искать без загрузки модели.
 
@@ -60,6 +60,8 @@ python webout.py --base-url https://example.org/documents
 | [Архитектура](docs/ARCHITECTURE.md) | Этапы обработки и форматы выгрузки |
 | [Журнал изменений](CHANGELOG.md) | История версий |
 
-Проект развивается в серии 0.x. Проверяйте результат OCR перед публикацией. Лицензия проекта пока не выбрана.
+Проект развивается в серии 0.x. Проверяйте результат OCR перед публикацией.
+
+Исходный код PDF Pipeline распространяется по [GNU Affero General Public License v3.0](LICENSE). У шрифта DejaVu Sans [своя лицензия](static/fonts/DejaVuSans-LICENSE.txt).
 
 Если PDF Pipeline пригодился для вашей коллекции, поставьте звезду на GitHub.

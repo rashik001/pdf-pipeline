@@ -19,7 +19,7 @@ macOS · Windows · English and Russian OCR · Local web app
 
 ## Quick start
 
-1. **[Download the ZIP](https://github.com/rashik001/pdf-pipeline/archive/refs/heads/main.zip) and extract it.** GitHub access to the repository is currently required.
+1. **[Download the ZIP](https://github.com/rashik001/pdf-pipeline/archive/refs/heads/main.zip) and extract it.**
 2. **Install.** On macOS, open Terminal in the extracted folder and run `bash setup-mac.command`. On Windows, double-click `setup-windows.bat`. The scripts set up an isolated Python environment and check Tesseract. Use Python **3.12** for the recommended setup.
 3. **Run.** On macOS, run `bash run.command`. On Windows, double-click `run.bat`. Open **<http://127.0.0.1:8000>** and drop in a PDF. Select **Поиск** to search processed documents. Select **Только по словам** to search without downloading the semantic model.
 
@@ -60,6 +60,8 @@ python webout.py --base-url https://example.org/documents
 | [Architecture (RU)](docs/ARCHITECTURE.md) | Processing stages and exports |
 | [Changelog (RU)](CHANGELOG.md) | Version history |
 
-The project is in the 0.x series. Review OCR output before publishing. Project license pending.
+The project is in the 0.x series. Review OCR output before publishing.
+
+PDF Pipeline source code is licensed under the [GNU Affero General Public License v3.0](LICENSE). The bundled DejaVu Sans font has its [own license](static/fonts/DejaVuSans-LICENSE.txt).
 
 If PDF Pipeline helps with your collection, give it a star on GitHub.
